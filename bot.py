@@ -29,9 +29,13 @@ from telegram_common import split_text
 LOG = logging.getLogger(__name__)
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
+KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
+DEFAULT_KAMINET_CHAT_MODEL = "(R) gpt-4.1"
+DEFAULT_KAMINET_BOUNDARY_MODEL = "(R) gpt-4.1-mini"
+DEFAULT_KAMINET_SUMMARY_MODEL = "(R) gpt-4.1-mini"
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
 NORI_COMMAND = re.compile(r"^/nori(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -72,6 +76,8 @@ UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
 UNCENSOREDLABS_SAFE_TIMEOUT = 25
+KAMINET_SLOTS = asyncio.Semaphore(2)
+KAMINET_TIMEOUT = 10
 UNLEASHED_RETRY_DELAYS = (0.5, 1.0)
 UNLEASHED_RETRY_BUDGET = 4
 UNLEASHED_QUOTA_WINDOWS = ("five_hour", "weekly", "monthly")
@@ -316,6 +322,10 @@ class Config:
     uncensoredlabs_safe_model: str = DEFAULT_UNCENSOREDLABS_SAFE_MODEL
     privileged_user_ids: frozenset[int] = frozenset()
     maintenance_text: str = ""
+    kaminet_key: str = field(default="", repr=False)
+    kaminet_chat_model: str = DEFAULT_KAMINET_CHAT_MODEL
+    kaminet_boundary_model: str = DEFAULT_KAMINET_BOUNDARY_MODEL
+    kaminet_summary_model: str = DEFAULT_KAMINET_SUMMARY_MODEL
 
     @classmethod
     def from_env(cls):
@@ -349,6 +359,10 @@ class Config:
             uncensoredlabs_key=uncensoredlabs_key, uncensoredlabs_model=uncensoredlabs_model,
             uncensoredlabs_safe_model=safe_model, privileged_user_ids=frozenset(map(int, ids)),
             maintenance_text=os.environ.get("NORI_MAINTENANCE_TEXT", ""),
+            kaminet_key=os.environ.get("KAMINET_API_KEY", "").strip(),
+            kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_CHAT_MODEL,
+            kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_BOUNDARY_MODEL,
+            kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_SUMMARY_MODEL,
         )
 
 
@@ -685,10 +699,11 @@ class ChatBot:
     async def request_completion(
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
         request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
-        validate_primary: Callable[[str], object] | None = None, safe_model: bool = False,
-        allow_fallback: bool = True, **options,
+        validate: Callable[[str], object] | None = None, safe_model: bool = False,
+        allow_fallback: bool = True, kaminet_model: str | None = None, **options,
     ) -> str:
-        if self.config.uncensoredlabs_key and not (skip_if_busy and UNCENSOREDLABS_SLOTS.locked()):
+        primary_skipped = bool(self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked())
+        if self.config.uncensoredlabs_key and not primary_skipped:
             primary_options = {"reasoning_effort": "none", **options}
             primary_model = self.config.uncensoredlabs_safe_model if safe_model else self.config.uncensoredlabs_model
             base_timeout = UNCENSOREDLABS_TIMEOUT if allow_fallback else UNCENSOREDLABS_SAFE_TIMEOUT
@@ -715,8 +730,8 @@ class ChatBot:
                 LOG.warning("UncensoredLabs: %s, переключение на UnleashedAPI", type(exc).__name__)
             else:
                 try:
-                    if validate_primary is not None:
-                        validate_primary(answer)
+                    if validate is not None:
+                        validate(answer)
                 except ValueError:
                     if not allow_fallback:
                         LOG.warning("UncensoredLabs: ValueError, строгий режим без переключения на UnleashedAPI")
@@ -738,6 +753,48 @@ class ChatBot:
             )
         ):
             raise UnleashedBusy
+        try:
+            answer = await self.request_unleashed(
+                messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
+            )
+            if self.config.kaminet_key and validate is not None:
+                validate(answer)
+        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+            if not self.config.kaminet_key or primary_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
+                raise
+            failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            LOG.warning("UnleashedAPI: %s, переключение на kaminet", failure)
+            model = kaminet_model or self.config.kaminet_chat_model
+            timeout = KAMINET_TIMEOUT if request_timeout is None else min(KAMINET_TIMEOUT, request_timeout)
+            kaminet_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with KAMINET_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{KAMINET_BASE_URL}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.kaminet_key}"},
+                        json={"model": model, "messages": messages, **kaminet_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as fallback_error:
+                failure = (
+                    fallback_error.response.status_code if isinstance(fallback_error, httpx.HTTPStatusError)
+                    else type(fallback_error).__name__
+                )
+                LOG.warning("kaminet: %s", failure)
+            else:
+                LOG.info("Ответ модели: kaminet (%s)", model)
+                return answer
+            raise
+        LOG.info("Ответ модели: UnleashedAPI")
+        return answer
+
+    async def request_unleashed(
+        self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
+        skip_if_busy: bool, retry_429: bool, options: dict,
+    ) -> str:
         remaining = UNLEASHED_RETRY_BUDGET
         for backoff in (*UNLEASHED_RETRY_DELAYS, None):
             async with UNLEASHED_SLOTS, asyncio.timeout(request_timeout):
@@ -760,9 +817,7 @@ class ChatBot:
             remaining -= delay
             LOG.info("UnleashedAPI: HTTP 429, повтор через %.1f с", delay)
             await sleep_before_unleashed_retry(delay)
-        answer = self.completion_text(response, mark_truncated)
-        LOG.info("Ответ модели: UnleashedAPI")
-        return answer
+        return self.completion_text(response, mark_truncated)
 
     @staticmethod
     def completion_text(response: httpx.Response, mark_truncated: bool) -> str:
@@ -773,7 +828,7 @@ class ChatBot:
         except (ValueError, KeyError, IndexError, TypeError):
             answer = None
         if not isinstance(answer, str) or not answer.strip():
-            raise ValueError("Пустой или некорректный ответ UnleashedAPI.")
+            raise ValueError("Пустой или некорректный ответ модели.")
         if mark_truncated and choice.get("finish_reason") == "length":
             last_code = None
             for last_code in REPLY_CODE.finditer(answer):
@@ -807,7 +862,8 @@ class ChatBot:
             verdict = await self.request_completion(
                 [{"role": "system", "content": prompt}, latest],
                 request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none", max_tokens=8,
-                validate_primary=parse, safe_model=safe_mode, allow_fallback=not safe_mode,
+                validate=parse, safe_model=safe_mode, allow_fallback=not safe_mode,
+                kaminet_model=self.config.kaminet_boundary_model,
             )
             blocked, complex_request = parse(verdict)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
@@ -917,7 +973,8 @@ class ChatBot:
                 {"role": "user", "content": json.dumps({
                     "previous_summary": memory.summary, "messages": oldest,
                 }, ensure_ascii=False)},
-            ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=500, safe_model=True)
+            ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=500,
+                safe_model=True, kaminet_model=self.config.kaminet_summary_model)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
         else:

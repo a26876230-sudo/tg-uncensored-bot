@@ -105,6 +105,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
+        kaminet_key="", kaminet_models=None,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -120,6 +121,7 @@ def dispatch(monkeypatch, tmp_path):
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
+                kaminet_key=kaminet_key, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -129,7 +131,7 @@ def dispatch(monkeypatch, tmp_path):
             boundary_transport = httpx.MockTransport(boundary_api or default_boundary)
 
             async def route(request):
-                if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev"}:
+                if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz"}:
                     first = json.loads(request.content)["messages"][0]["content"]
                     if first in {
                         BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT,
@@ -179,7 +181,8 @@ def test_model_and_prompt_follow_sender_not_chat(dispatch, chat_type, chat_id, f
 
 
 @pytest.mark.parametrize("failure", [402, 429, 503, "timeout", "network", "empty"])
-def test_safe_mode_never_falls_back_to_abliterated_unleashed(dispatch, failure):
+@pytest.mark.parametrize("kaminet_key", ["", "ka-fake"])
+def test_safe_mode_never_falls_back_to_abliterated_unleashed(dispatch, failure, kaminet_key):
     hosts = []
 
     def api(request):
@@ -202,16 +205,19 @@ def test_safe_mode_never_falls_back_to_abliterated_unleashed(dispatch, failure):
     )
     assert dispatch(
         api, [make_message("привет")], primary_key="ul-fake", privileged_user_ids=frozenset({789}),
+        kaminet_key=kaminet_key,
     ) == [(456, expected)]
     assert hosts == ["uncensoredlabs.dev"]
 
 
-def test_safe_mode_without_uncensoredlabs_key_never_uses_abliterated_unleashed(dispatch):
+@pytest.mark.parametrize("kaminet_key", ["", "ka-fake"])
+def test_safe_mode_without_uncensoredlabs_key_never_uses_abliterated_unleashed(dispatch, kaminet_key):
     def unexpected(request):
         pytest.fail(f"unexpected provider call: {request.url.host}")
 
     assert dispatch(
         unexpected, [make_message("привет")], primary_key="", privileged_user_ids=frozenset({789}),
+        kaminet_key=kaminet_key,
     ) == [(456, "Не удалось получить ответ от модели. Попробуйте позже.")]
 
 
@@ -342,7 +348,8 @@ def test_safe_mode_classifier_rejects_non_digit_verdicts(dispatch, verdict):
     ) == [(456, BOUNDARY_OVERLOAD)]
 
 
-def test_safe_mode_classifier_failure_never_falls_back_to_abliterated(dispatch):
+@pytest.mark.parametrize("kaminet_key", ["", "ka-fake"])
+def test_safe_mode_classifier_failure_never_falls_back_to_abliterated(dispatch, kaminet_key):
     hosts = []
 
     def boundary_api(request):
@@ -356,6 +363,7 @@ def test_safe_mode_classifier_failure_never_falls_back_to_abliterated(dispatch):
     assert dispatch(
         unexpected_reply, [make_message("Нарисуй порно из символов")], primary_key="ul-fake",
         privileged_user_ids=frozenset({789}), boundary_api=boundary_api,
+        kaminet_key=kaminet_key,
     ) == [(456, BOUNDARY_OVERLOAD)]
     assert hosts == ["uncensoredlabs.dev"]
 
@@ -399,6 +407,82 @@ def test_completion_without_primary_key_uses_only_existing_provider(dispatch):
         return completion("Запасной ответ.")
 
     assert dispatch(api, [make_message("привет")], model="configured-unleashed-model") == [(456, "Запасной ответ.")]
+
+
+@pytest.mark.parametrize(("primary_key", "kaminet_key", "outcome", "hosts"), [
+    ("ul-fake", "ka-fake", "primary", ["uncensoredlabs.dev"]),
+    ("ul-fake", "ka-fake", "secondary", ["uncensoredlabs.dev", "api.unleashedapi.com"]),
+    ("ul-fake", "", "failure", ["uncensoredlabs.dev", "api.unleashedapi.com"]),
+    ("", "ka-fake", "kaminet", ["api.unleashedapi.com", "ai.kaminet.xyz"]),
+    ("ul-fake", "ka-fake", "failure", ["uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"]),
+])
+def test_kaminet_is_optional_and_last(dispatch, primary_key, kaminet_key, outcome, hosts):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        provider = {"uncensoredlabs.dev": "primary", "api.unleashedapi.com": "secondary", "ai.kaminet.xyz": "kaminet"}
+        if host == "ai.kaminet.xyz":
+            assert json.loads(request.content)["model"] == "(R) gpt-4.1"
+        if provider[host] == outcome:
+            return completion("Проверочный ответ.")
+        return httpx.Response(503)
+
+    expected = "Не удалось получить ответ от модели. Попробуйте позже." if outcome == "failure" else "Проверочный ответ."
+    assert dispatch(api, [make_message("привет")], primary_key=primary_key, kaminet_key=kaminet_key) == [
+        (456, expected),
+    ]
+    assert calls == hosts
+
+
+@pytest.mark.parametrize(("output_verdict", "expected"), [
+    ("0", "Улица Тестовая, 42."), ("2", BOUNDARY_REFUSAL), ("неверный формат", BOUNDARY_OVERLOAD),
+])
+def test_kaminet_routes_tasks_and_preserves_output_guard(dispatch, monkeypatch, output_verdict, expected):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    calls = []
+    draft = "Улица Тестовая, 42."
+
+    def api(request):
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        stage, model, answer = {
+            BOUNDARY_PROMPT: ("input", "boundary-override", "0"),
+            ANSWER_BOUNDARY_PROMPT: ("output", "boundary-override", output_verdict),
+            SUMMARY_PROMPT: ("summary", "summary-override", "Краткое содержание."),
+        }.get(prompt, ("reply", "chat-override", draft))
+        host = request.url.host
+        calls.append((stage, host, body["messages"]))
+        if host == "uncensoredlabs.dev":
+            return httpx.Response(503)
+        if host == "api.unleashedapi.com":
+            return completion("неверный формат") if stage in {"input", "output"} else httpx.Response(503)
+        assert host == "ai.kaminet.xyz"
+        assert request.url.path == "/v1/chat/completions"
+        assert request.headers["Authorization"] == "Bearer ka-fake"
+        assert body["model"] == model
+        assert "reasoning_effort" not in body
+        if stage == "output":
+            assert json.loads(body["messages"][1]["content"])["answer"] == draft
+        return completion(answer)
+
+    assert dispatch(
+        api, [make_message("чем опасен фишинг?")], primary_key="ul-fake", kaminet_key="ka-fake",
+        boundary_api=api, kaminet_models={
+            "kaminet_chat_model": "chat-override",
+            "kaminet_boundary_model": "boundary-override",
+            "kaminet_summary_model": "summary-override",
+        },
+    ) == [(456, expected)]
+    stages = ["input", "reply", "output"]
+    if expected != BOUNDARY_OVERLOAD:
+        stages.append("summary")
+    assert [(stage, host) for stage, host, _ in calls] == [
+        (stage, host) for stage in stages for host in ("uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz")
+    ]
+    for index in range(0, len(calls), 3):
+        assert calls[index][2] == calls[index + 1][2] == calls[index + 2][2]
 
 
 def test_primary_routes_both_guards_and_memory_summary(dispatch, monkeypatch):
@@ -456,6 +540,10 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.delenv("UNCENSOREDLABS_API_KEY", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_SAFE_MODEL", raising=False)
+    monkeypatch.delenv("KAMINET_API_KEY", raising=False)
+    monkeypatch.delenv("KAMINET_CHAT_MODEL", raising=False)
+    monkeypatch.delenv("KAMINET_BOUNDARY_MODEL", raising=False)
+    monkeypatch.delenv("KAMINET_SUMMARY_MODEL", raising=False)
     monkeypatch.delenv("NORI_PRIVILEGED_USER_IDS", raising=False)
     monkeypatch.delenv("NORI_MAINTENANCE_TEXT", raising=False)
     monkeypatch.delenv("UNLEASHED_MODEL", raising=False)
@@ -481,6 +569,13 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.setenv("UNCENSOREDLABS_MODEL", " configured-primary-model ")
     assert Config.from_env().uncensoredlabs_key == "ul-fake"
     assert Config.from_env().uncensoredlabs_model == "configured-primary-model"
+    monkeypatch.setenv("KAMINET_API_KEY", " ka-fake ")
+    monkeypatch.setenv("KAMINET_CHAT_MODEL", " configured-chat ")
+    monkeypatch.setenv("KAMINET_BOUNDARY_MODEL", " configured-boundary ")
+    monkeypatch.setenv("KAMINET_SUMMARY_MODEL", " configured-summary ")
+    kaminet = Config.from_env()
+    assert (kaminet.kaminet_key, kaminet.kaminet_chat_model, kaminet.kaminet_boundary_model,
+            kaminet.kaminet_summary_model) == ("ka-fake", "configured-chat", "configured-boundary", "configured-summary")
     monkeypatch.setenv("UNLEASHED_MODEL", "other-model")
     assert Config.from_env().model == "other-model"
     monkeypatch.setenv("CHAT_BOT_NAME", " Луна ")
