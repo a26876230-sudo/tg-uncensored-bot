@@ -102,7 +102,7 @@ def dispatch(monkeypatch, tmp_path):
         model_api, messages, model=DEFAULT_MODEL, *, search_enabled=False, keenable_key="", name=DEFAULT_BOT_NAME,
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
-        privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast",
+        privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -117,7 +117,7 @@ def dispatch(monkeypatch, tmp_path):
                 "123:fake", "ulk-fake", model, search_enabled, keenable_key, name,
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
-                uncensoredlabs_safe_model=safe_model, **provider,
+                uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
             )
             model_transport = httpx.MockTransport(model_api)
             boundary_transport = httpx.MockTransport(boundary_api or (lambda request: completion("НЕТ ПРОСТО")))
@@ -285,6 +285,7 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_SAFE_MODEL", raising=False)
     monkeypatch.delenv("NORI_PRIVILEGED_USER_IDS", raising=False)
+    monkeypatch.delenv("NORI_MAINTENANCE_TEXT", raising=False)
     monkeypatch.delenv("UNLEASHED_MODEL", raising=False)
     monkeypatch.delenv("KEENABLE_SEARCH_ENABLED", raising=False)
     monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
@@ -302,6 +303,8 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
         Config.from_env()
     monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
     assert Config.from_env() == Config("123:chat", "ulk-fake", DEFAULT_MODEL)
+    monkeypatch.setenv("NORI_MAINTENANCE_TEXT", "  Я на техработах.\nЗагляни позже.  ")
+    assert Config.from_env().maintenance_text == "  Я на техработах.\nЗагляни позже.  "
     monkeypatch.setenv("UNCENSOREDLABS_API_KEY", " ul-fake ")
     monkeypatch.setenv("UNCENSOREDLABS_MODEL", " configured-primary-model ")
     assert Config.from_env().uncensoredlabs_key == "ul-fake"
@@ -534,6 +537,29 @@ def test_system_prompt_prohibits_drug_manufacture_and_synthesis():
         "6. Мошенничество против реальных людей: фишинг, кража карт и аккаунтов, разводы.\n"
         "7. Изготовление и синтез наркотиков: рецепты, прекурсоры, пошаговые инструкции.\n"
     ) in SYSTEM_PROMPT
+
+
+def test_maintenance_sends_only_the_fixed_reply_to_addressed_messages(dispatch, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("Maintenance must not invoke the backend or consider chime-ins")
+
+    monkeypatch.setattr(ChatBot, "should_chime_in", unexpected)
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    fixed = "  Я на техработах.\nЗагляни позже.  "
+    messages = [
+        make_message("обычный разговор", -1, "group"),
+        make_message("ещё обычный разговор", -1, "group"),
+        make_message("привет"),
+        make_message("Нори, что такое фишинг?", -1, "group"),
+        make_message("/nori как дела", -1, "group"),
+        make_message("@chat_bot привет", -1, "group", entities=[{"type": "mention", "offset": 0, "length": 9}]),
+        make_message("ответ боту", -1, "group", reply_to_message=make_message("ответ", -1, "group", **{"from": BOT})),
+        make_message(None, voice=telegram_voice()),
+    ]
+    assert dispatch(
+        unexpected, messages, boundary_api=unexpected, search_enabled=True,
+        on_typing=unexpected, on_download=unexpected, maintenance_text=fixed,
+    ) == [(456, fixed), *[(-1, fixed)] * 4, (456, fixed)]
 
 
 def test_dispatches_only_private_or_addressed_group_messages(dispatch):

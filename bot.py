@@ -235,6 +235,7 @@ class Config:
     uncensoredlabs_model: str = DEFAULT_UNCENSOREDLABS_MODEL
     uncensoredlabs_safe_model: str = DEFAULT_UNCENSOREDLABS_SAFE_MODEL
     privileged_user_ids: frozenset[int] = frozenset()
+    maintenance_text: str = ""
 
     @classmethod
     def from_env(cls):
@@ -267,6 +268,7 @@ class Config:
             token, api_key, model, search_enabled, keenable_key, name, db_path, groq_key, vision_model, sticker_set,
             uncensoredlabs_key=uncensoredlabs_key, uncensoredlabs_model=uncensoredlabs_model,
             uncensoredlabs_safe_model=safe_model, privileged_user_ids=frozenset(map(int, ids)),
+            maintenance_text=os.environ.get("NORI_MAINTENANCE_TEXT", ""),
         )
 
 
@@ -854,6 +856,10 @@ class ChatBot:
             return
         text = message.text or message.caption or ""
         query = self.addressed_query(message, text.strip(), context.bot.id, context.bot.username)
+        if self.config.maintenance_text:
+            if query is not None:
+                await message.reply_text(self.config.maintenance_text)
+            return
         if query is None and not text.strip():
             return
 
@@ -1008,7 +1014,9 @@ def main():
         config = Config.from_env()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    if not config.privileged_user_ids:
+    if config.maintenance_text:
+        LOG.info("Нори: включён режим техработ.")
+    elif not config.privileged_user_ids:
         LOG.info("NORI_PRIVILEGED_USER_IDS не задан: для адресованных ответов всем доступен прежний режим.")
     build_application(config).run_polling(allowed_updates=[Update.MESSAGE])
 
