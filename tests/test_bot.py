@@ -1451,17 +1451,13 @@ def test_unleashed_request_slots_are_shared_and_waiting_does_not_consume_check_t
     asyncio.run(run())
 
 
-@pytest.mark.parametrize(("draft", "sent"), [
-    ("А, поняла. [next] Ты не про меня.", "А, поняла.\n\nТы не про меня."),
-    ("~~~txt\n" + "🙂" * 2049 + "\n~~~", "~~~txt\n" + "🙂" * 2044 + "…"),
-])
-def test_addressed_group_reply_is_delivered_once(dispatch, monkeypatch, draft, sent):
+def test_addressed_group_reply_is_delivered_once(dispatch, monkeypatch):
     monkeypatch.setattr("bot.random.random", lambda: 0)
     prompts = []
 
     def model_api(request):
         prompts.append(json.loads(request.content)["messages"])
-        return completion(draft)
+        return completion("А, поняла. [next] Ты не про меня.")
 
     messages = [
         make_message("обычное сообщение", -1, "group") for _ in range(CHIME_MIN_MESSAGES)
@@ -1471,9 +1467,19 @@ def test_addressed_group_reply_is_delivered_once(dispatch, monkeypatch, draft, s
         reply_to_message=make_message("Ладно, ухожу.", -1, "group", **{"from": BOT}),
     ))
 
-    assert dispatch(model_api, messages) == [(-1, sent)]
+    assert dispatch(model_api, messages) == [(-1, "А, поняла.\n\nТы не про меня.")]
     assert len(prompts) == 1
     assert CHIME_PROMPT not in prompts[0][0]["content"]
+
+
+def test_addressed_group_reply_preserves_code_when_it_cannot_fit_in_one_message(dispatch):
+    first = "Первый пример:\n\n```txt\n" + "🙂" * 1200 + "\n```"
+    second = "Второй пример:\n\n```txt\n" + "🙂" * 1200 + "\n```"
+    message = make_message("/nori покажи два примера", -1, "group")
+
+    assert dispatch(lambda request: completion(f"{first}\n[next]\n{second}"), [message]) == [
+        (-1, first), (-1, second),
+    ]
 
 
 @pytest.mark.parametrize(("chat_type", "followup_fields"), [

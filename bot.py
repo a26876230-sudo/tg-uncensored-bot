@@ -689,9 +689,8 @@ class ChatBot:
             text = "\n\n".join(bubbles)
             pages = split_text(text)
             first = next(pages)
-            if next(pages, None) is not None:
-                first = next(split_text(first, limit=4095)) + "…"
-            bubbles = (first,)
+            if next(pages, None) is None:
+                bubbles = (first,)
         for bubble in bubbles:
             async with show_typing(message):
                 await pause_before_bubble(bubble)
