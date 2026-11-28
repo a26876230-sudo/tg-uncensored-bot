@@ -1154,7 +1154,8 @@ class ChatBot:
         spontaneous = query is None
         group_dialogue = None
         if group and not spontaneous:
-            group_dialogue = GroupDialogue(user.id if user else None, message.message_thread_id)
+            topic_id = message.message_thread_id if message.is_topic_message else None
+            group_dialogue = GroupDialogue(user.id if user else None, topic_id)
         if spontaneous:
             memory.messages_since_reply += 1
             if not group or media is not None or not self.should_chime_in(memory, text.strip()):

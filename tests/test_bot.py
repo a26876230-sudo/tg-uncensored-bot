@@ -1476,7 +1476,11 @@ def test_addressed_group_reply_is_delivered_once(dispatch, monkeypatch, draft, s
     assert CHIME_PROMPT not in prompts[0][0]["content"]
 
 
-def test_addressed_group_prompt_prioritizes_the_current_dialogue(dispatch):
+@pytest.mark.parametrize(("chat_type", "followup_fields"), [
+    ("group", {}),
+    ("supergroup", {"message_thread_id": 123}),
+])
+def test_addressed_group_prompt_prioritizes_the_current_dialogue(dispatch, chat_type, followup_fields):
     prompts = []
     other_user = {"from": {**USER, "id": 789}}
 
@@ -1485,13 +1489,14 @@ def test_addressed_group_prompt_prioritizes_the_current_dialogue(dispatch):
         return completion(("Ладно, ухожу.", "Хорошее описание.", "А, ты не про меня.")[len(prompts) - 1])
 
     dispatch(model_api, [
-        make_message("/nori не ему это говори", -1, "group"),
-        make_message("/nori оцени описание Дилана", -1, "group", **other_user),
-        make_message("Внесено пять миллионов в казну клана", -1, "group", **other_user),
+        make_message("/nori не ему это говори", -1, chat_type),
+        make_message("/nori оцени описание Дилана", -1, chat_type, **other_user),
+        make_message("Внесено пять миллионов в казну клана", -1, chat_type, **other_user),
     ])
     followup = make_message(
-        "да не ты", -1, "group",
-        reply_to_message=make_message("Ладно, ухожу.", -1, "group", **{"from": BOT}),
+        "да не ты", -1, chat_type,
+        reply_to_message=make_message("Ладно, ухожу.", -1, chat_type, **{"from": BOT}),
+        **followup_fields,
     )
 
     assert dispatch(model_api, [followup]) == [(-1, "А, ты не про меня.")]
