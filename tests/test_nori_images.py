@@ -158,6 +158,31 @@ def test_fal_restyle_sends_base64_photo_and_tolerance():
     assert "LEGO minifigure" in captured["body"]["prompt"]
 
 
+def test_fal_paid_rate_limit_blocks_non_privileged_and_exempts_privileged():
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        encoded = base64.b64encode(FAKE_PNG).decode("ascii")
+        return httpx.Response(200, json={"images": [{"url": f"data:image/png;base64,{encoded}"}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            gen = ImageGenerator(http, fal_key="fal-secret", paid_limit_per_hour=2)
+            await gen.generate("cat 1", safe_mode=True, user_id=101, privileged=False)
+            await gen.generate("cat 2", safe_mode=True, user_id=101, privileged=False)
+            with pytest.raises(ImageError, match="Лимит"):
+                await gen.generate("cat 3", safe_mode=True, user_id=101, privileged=False)
+            # Other user still has quota, and privileged user bypasses limit
+            await gen.generate("dog 1", safe_mode=True, user_id=202, privileged=False)
+            for i in range(3):
+                await gen.generate(f"priv {i}", safe_mode=False, user_id=789, privileged=True)
+
+    asyncio.run(run())
+    assert calls == 6
+
+
 def test_pollinations_fallback_generate_and_vision_restyle():
     requested_urls = []
 

@@ -1,8 +1,10 @@
 import asyncio
 import base64
+from collections import deque
 import logging
 import random
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import quote, urlparse
 
@@ -21,6 +23,9 @@ IMAGE_SAFETY_TIMEOUT = 18
 MAX_GENERATED_IMAGE_BYTES = 10_000_000
 MAX_PROMPT_CHARS = 600
 IMAGE_SLOTS = asyncio.Semaphore(2)
+PAID_IMAGE_LIMIT_PER_HOUR = 10
+PAID_IMAGE_WINDOW_SECONDS = 3600.0
+PAID_IMAGE_LIMIT_MSG = "Лимит генерации картинок исчерпан. Попробуй позже."
 
 IMAGINE_COMMAND = re.compile(
     r"^/(?:imagine|img|draw)(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$",
@@ -331,11 +336,34 @@ class ImageGenerator:
         fal_key: str = "",
         fal_image_model: str = DEFAULT_FAL_IMAGE_MODEL,
         fal_edit_model: str = DEFAULT_FAL_EDIT_MODEL,
+        paid_limit_per_hour: int = PAID_IMAGE_LIMIT_PER_HOUR,
     ):
         self.http = http
         self.fal_key = fal_key
         self.fal_image_model = fal_image_model or DEFAULT_FAL_IMAGE_MODEL
         self.fal_edit_model = fal_edit_model or DEFAULT_FAL_EDIT_MODEL
+        self.paid_limit_per_hour = max(1, paid_limit_per_hour)
+        self._paid_usage: dict[int, deque[float]] = {}
+
+    def _consume_paid_quota(self, user_id: int | None, *, privileged: bool) -> None:
+        if not self.fal_key or privileged:
+            return
+        now = time.monotonic()
+        cutoff = now - PAID_IMAGE_WINDOW_SECONDS
+        key = user_id if user_id is not None else 0
+        bucket = self._paid_usage.get(key)
+        if bucket is None:
+            bucket = deque()
+            self._paid_usage[key] = bucket
+        while bucket and bucket[0] <= cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.paid_limit_per_hour:
+            raise ImageError(PAID_IMAGE_LIMIT_MSG)
+        bucket.append(now)
+        if len(self._paid_usage) > 1000:
+            expired = [uid for uid, times in self._paid_usage.items() if not times or times[-1] <= cutoff]
+            for uid in expired:
+                self._paid_usage.pop(uid, None)
 
     async def _download_image(self, url: str) -> tuple[bytes, str]:
         safe_url = _validate_download_url(url)
@@ -415,12 +443,15 @@ class ImageGenerator:
             raise ImageError("Не удалось сгенерировать картинку. Попробуйте позже.") from None
         return GeneratedImage(data=data, filename=filename, provider="pollinations")
 
-    async def generate(self, prompt: str, *, safe_mode: bool) -> GeneratedImage:
+    async def generate(
+        self, prompt: str, *, safe_mode: bool, user_id: int | None = None, privileged: bool = False,
+    ) -> GeneratedImage:
         cleaned = prompt.strip()[:MAX_PROMPT_CHARS]
         if not cleaned:
             raise ImageError("Напиши, что нарисовать.")
         async with IMAGE_SLOTS:
             if self.fal_key:
+                self._consume_paid_quota(user_id, privileged=privileged)
                 return await self._fal_request(
                     self.fal_image_model,
                     {
@@ -441,6 +472,8 @@ class ImageGenerator:
         safe_mode: bool,
         groq: AsyncGroq | None,
         vision_model: str,
+        user_id: int | None = None,
+        privileged: bool = False,
     ) -> GeneratedImage:
         _, resolved_prompt = resolve_style(style_prompt)
         if not resolved_prompt:
@@ -448,6 +481,7 @@ class ImageGenerator:
         full_prompt = resolved_prompt[:MAX_PROMPT_CHARS]
         async with IMAGE_SLOTS:
             if self.fal_key:
+                self._consume_paid_quota(user_id, privileged=privileged)
                 mime = _detect_mime(photo)
                 image_url = f"data:{mime};base64,{base64.b64encode(photo).decode('ascii')}"
                 return await self._fal_request(

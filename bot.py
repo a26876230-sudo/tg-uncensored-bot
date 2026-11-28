@@ -1108,7 +1108,7 @@ class ChatBot:
     async def handle_image_request(
         self, message: Message, image_request: ImageRequest, photo_source: Message | None, *,
         quote: str | None, safe_mode: bool, chat_id: int, memory: ChatMemory, remembered: dict[str, str],
-        group: bool,
+        group: bool, user_id: int | None = None, privileged: bool = False,
     ):
         saved = [remembered] if group else []
         refusal = SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL
@@ -1155,10 +1155,13 @@ class ChatBot:
                     generated = await self.images.restyle(
                         photo_bytes, prompt_en, safe_mode=safe_mode,
                         groq=self.groq, vision_model=self.config.vision_model,
+                        user_id=user_id, privileged=privileged,
                     )
                 else:
                     prompt_en = await self.translate_image_prompt(image_request.prompt, safe_mode=safe_mode)
-                    generated = await self.images.generate(prompt_en, safe_mode=safe_mode)
+                    generated = await self.images.generate(
+                        prompt_en, safe_mode=safe_mode, user_id=user_id, privileged=privileged,
+                    )
 
                 if safe_mode:
                     is_safe = await check_generated_image_safe(self.groq, generated.data, self.config.vision_model)
@@ -1258,9 +1261,11 @@ class ChatBot:
                     name_pattern=self.name_pattern, username=context.bot.username,
                 )
             if image_request is not None:
+                is_privileged = bool(privileged_ids) and user is not None and user.id in privileged_ids
                 await self.handle_image_request(
                     message, image_request, photo_source, quote=quote, safe_mode=safe_mode,
                     chat_id=chat_id, memory=memory, remembered=original, group=group,
+                    user_id=user.id if user else None, privileged=is_privileged,
                 )
                 return
         if not query and not media:
