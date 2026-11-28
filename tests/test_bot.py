@@ -115,7 +115,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None, fal_key="", running=False,
+        kaminet_key="", kaminet_models=None, fal_key="", running=False, video_daily_limit=3,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -131,7 +131,7 @@ def dispatch(monkeypatch, tmp_path):
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, fal_key=fal_key, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, fal_key=fal_key, video_daily_limit=video_daily_limit, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -334,6 +334,47 @@ def test_video_allows_only_one_job_per_chat(dispatch):
         api, [make_message("/video кот"), make_message("/video собака")], fal_key="fal-test",
         privileged_user_ids=frozenset({USER["id"]}), running=True,
     ) == [(456, "Я уже делаю видео для этого чата. Подождите немного."), (456, "<video>")]
+
+
+def test_video_daily_quota_counts_only_accepted_jobs_and_persists_across_chats(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.prepare_video_review", AsyncMock(return_value=(MOCK_MP4, [b"frame"])))
+    submitted = []
+
+    def api(request):
+        if request.url.host == "uncensoredlabs.dev":
+            return completion("2")
+        if request.method == "POST":
+            prompt = json.loads(request.content)["prompt"]
+            submitted.append(prompt)
+            if prompt == "ошибка":
+                return httpx.Response(503)
+        return video_job(request, strict=True, prompt="кот")
+
+    def boundary(request):
+        prompt = json.loads(request.content)["messages"][-1]["content"]
+        return completion("2" if prompt == "запрет" else "0")
+
+    config = dict(fal_key="fal-test", primary_key="strict-test", boundary_api=boundary, video_daily_limit=1)
+    assert dispatch(api, [make_message(f"/video {prompt}") for prompt in ("запрет", "ошибка", "кот")], **config) == [
+        (456, SAFE_REFUSAL), (456, "Не удалось сделать видео. Попробуйте позже."), (456, SAFE_REFUSAL),
+    ]
+    assert dispatch(api, [make_message("/video кот", chat_id=-9, chat_type="supergroup")], **config) == [
+        (-9, "Лимит видео на сегодня исчерпан. Попробуйте завтра после 00:00 UTC."),
+    ]
+    another_user = make_message("/video кот", chat_id=-9, chat_type="supergroup")
+    another_user["from"] = {**USER, "id": 789}
+    assert dispatch(api, [another_user], **config) == [(-9, SAFE_REFUSAL)]
+    assert submitted == ["ошибка", "кот", "кот"]
+
+
+def test_privileged_video_has_no_daily_quota(dispatch):
+    def api(request):
+        return video_job(request, strict=False, prompt="кот")
+
+    assert dispatch(
+        api, [make_message("/video кот"), make_message("/video кот")], fal_key="fal-test",
+        video_daily_limit=1, privileged_user_ids=frozenset({USER["id"]}),
+    ) == [(456, "<video>"), (456, "<video>")]
 
 
 def completion(content):

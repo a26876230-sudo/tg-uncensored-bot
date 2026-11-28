@@ -7,10 +7,11 @@ import random
 import re
 import sqlite3
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from itertools import islice
 from pathlib import Path
@@ -42,6 +43,7 @@ DEFAULT_KAMINET_BOUNDARY_MODEL = "(R) gpt-4.1-mini"
 DEFAULT_KAMINET_SUMMARY_MODEL = "(R) gpt-4.1-mini"
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
+DEFAULT_VIDEO_DAILY_LIMIT = 3
 NORI_COMMAND = re.compile(r"^/nori(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
 VOICE_COMMAND = re.compile(r"^/voice(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
 HISTORY_MESSAGES = 100
@@ -338,6 +340,7 @@ class Config:
     kaminet_summary_model: str = DEFAULT_KAMINET_SUMMARY_MODEL
     fal_key: str = field(default="", repr=False)
     video_model: str = DEFAULT_VIDEO_MODEL
+    video_daily_limit: int = DEFAULT_VIDEO_DAILY_LIMIT
 
     @classmethod
     def from_env(cls):
@@ -366,6 +369,9 @@ class Config:
         ids = [item.strip() for item in raw_ids.split(",")] if raw_ids else []
         if any(not re.fullmatch(r"[1-9][0-9]*", item) for item in ids):
             raise ValueError("NORI_PRIVILEGED_USER_IDS: укажите положительные Telegram user ID через запятую.")
+        raw_limit = os.environ.get("NORI_VIDEO_DAILY_LIMIT", "").strip() or str(DEFAULT_VIDEO_DAILY_LIMIT)
+        if not re.fullmatch(r"[1-9][0-9]*", raw_limit):
+            raise ValueError("NORI_VIDEO_DAILY_LIMIT: укажите положительное целое число.")
         return cls(
             token, api_key, model, search_enabled, keenable_key, name, db_path, groq_key, vision_model, sticker_set,
             uncensoredlabs_key=uncensoredlabs_key, uncensoredlabs_model=uncensoredlabs_model,
@@ -377,6 +383,7 @@ class Config:
             kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_SUMMARY_MODEL,
             fal_key=os.environ.get("FAL_KEY", "").strip(),
             video_model=os.environ.get("NORI_VIDEO_MODEL", "").strip() or DEFAULT_VIDEO_MODEL,
+            video_daily_limit=int(raw_limit),
         )
 
 
@@ -494,6 +501,12 @@ class MemoryStore:
                     UNIQUE (chat_id, user_id)
                 )
             """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS video_quota (
+                    day TEXT NOT NULL, sender_id INTEGER NOT NULL, submitted INTEGER NOT NULL,
+                    PRIMARY KEY (day, sender_id)
+                )
+            """)
 
     def load(self) -> dict[int, ChatMemory]:
         return {
@@ -507,6 +520,20 @@ class MemoryStore:
                 INSERT INTO chat_memory (chat_id, recent, summary) VALUES (?, ?, ?)
                 ON CONFLICT(chat_id) DO UPDATE SET recent = excluded.recent, summary = excluded.summary
             """, (chat_id, json.dumps(list(memory.recent), ensure_ascii=False), memory.summary))
+
+    def video_submissions(self, day: str, sender_id: int) -> int:
+        row = self.db.execute(
+            "SELECT submitted FROM video_quota WHERE day = ? AND sender_id = ?", (day, sender_id),
+        ).fetchone()
+        return row[0] if row else 0
+
+    def record_video_submission(self, day: str, sender_id: int):
+        with self.db:
+            self.db.execute("DELETE FROM video_quota WHERE day < ?", (day,))
+            self.db.execute("""
+                INSERT INTO video_quota (day, sender_id, submitted) VALUES (?, ?, 1)
+                ON CONFLICT(day, sender_id) DO UPDATE SET submitted = submitted + 1
+            """, (day, sender_id))
 
     def close(self):
         self.db.close()
@@ -611,6 +638,7 @@ class ChatBot:
         self.quota_cooldown_until = 0.0
         self.sticker_ids: dict[str, str] | None = None
         self.video_chats: set[int] = set()
+        self.video_pending: Counter[tuple[str, int]] = Counter()
 
     def should_chime_in(self, memory: ChatMemory, text: str) -> bool:
         now = time.monotonic()
@@ -1090,8 +1118,31 @@ class ChatBot:
         if verdict.strip() != "0":
             raise VideoRefused
 
-    async def send_generated_video(self, message: Message, prompt: str, *, strict: bool):
+    async def send_generated_video(self, message: Message, prompt: str, *, quota_sender: int | None):
+        strict = quota_sender is not None
+        reservation = None
+
+        def release_reservation():
+            nonlocal reservation
+            if reservation is not None:
+                self.video_pending[reservation] -= 1
+                if not self.video_pending[reservation]:
+                    del self.video_pending[reservation]
+                reservation = None
+
+        def record_submission():
+            if reservation is not None:
+                self.store.record_video_submission(*reservation)
+                release_reservation()
+
         try:
+            if quota_sender is not None:
+                quota_key = (datetime.now(UTC).date().isoformat(), quota_sender)
+                if self.store.video_submissions(*quota_key) + self.video_pending[quota_key] >= self.config.video_daily_limit:
+                    await message.reply_text("Лимит видео на сегодня исчерпан. Попробуйте завтра после 00:00 UTC.")
+                    return
+                self.video_pending[quota_key] += 1
+                reservation = quota_key
             async with show_typing(message, ChatAction.UPLOAD_VIDEO):
                 if strict:
                     if any(pattern.search(prompt) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS):
@@ -1104,7 +1155,10 @@ class ChatBot:
                         raise VideoRefused from exc
                     if verdict is None or verdict[0]:
                         raise VideoRefused
-                video = await generate_video(self.http, self.config.fal_key, self.config.video_model, prompt, strict=strict)
+                video = await generate_video(
+                    self.http, self.config.fal_key, self.config.video_model, prompt,
+                    strict=strict, on_submitted=record_submission,
+                )
                 if strict:
                     video, frames = await prepare_video_review(video)
                     await self.check_video_frames(frames)
@@ -1113,10 +1167,11 @@ class ChatBot:
                 )
         except VideoRefused:
             await message.reply_text(SAFE_REFUSAL if strict else BOUNDARY_REFUSAL)
-        except (VideoError, TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError, TelegramError) as exc:
+        except (VideoError, TimeoutError, httpx.HTTPError, httpx.InvalidURL, ValueError, TelegramError, sqlite3.Error) as exc:
             LOG.warning("Видео не отправлено: %s", type(exc).__name__)
             await message.reply_text("Не удалось сделать видео. Попробуйте позже.")
         finally:
+            release_reservation()
             self.video_chats.discard(message.chat.id)
 
     async def handle_video(self, message: Message, context: ContextTypes.DEFAULT_TYPE, prompt: str):
@@ -1128,9 +1183,12 @@ class ChatBot:
             await message.reply_text("Я уже делаю видео для этого чата. Подождите немного.")
         else:
             user = message.from_user if not message.sender_chat else None
-            strict = user is None or user.id not in self.config.privileged_user_ids
+            if user is not None:
+                quota_sender = None if user.id in self.config.privileged_user_ids else user.id
+            else:
+                quota_sender = message.sender_chat.id if message.sender_chat else message.chat.id
             self.video_chats.add(message.chat.id)
-            job = self.send_generated_video(message, prompt, strict=strict)
+            job = self.send_generated_video(message, prompt, quota_sender=quota_sender)
             if context.application.running:
                 context.application.create_task(job)
             else:

@@ -1,5 +1,6 @@
 import asyncio
 import re
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -48,14 +49,21 @@ def queue_link(value: object, suffix: str) -> httpx.URL:
     return url
 
 
-async def generate_video(http: httpx.AsyncClient, key: str, model: str, prompt: str, *, strict: bool) -> bytes:
+async def generate_video(
+    http: httpx.AsyncClient, key: str, model: str, prompt: str, *,
+    strict: bool, on_submitted: Callable[[], None] | None = None,
+) -> bytes:
     if not re.fullmatch(r"[a-zA-Z0-9_-]+(?:/[a-zA-Z0-9_.-]+)+", model) or {"..", "."} & set(model.split("/")):
         raise VideoError
     headers = {"Authorization": f"Key {key}"}
     async with asyncio.timeout(VIDEO_TIMEOUT):
-        job = response_object(await http.post(f"{QUEUE_URL}/{model}", headers=headers, json={
+        submission = await http.post(f"{QUEUE_URL}/{model}", headers=headers, json={
             "prompt": prompt, "enable_safety_checker": strict, "enable_output_safety_checker": strict,
-        }))
+        })
+        submission.raise_for_status()
+        if on_submitted is not None:
+            on_submitted()
+        job = response_object(submission)
         job_id = job.get("request_id")
         if not isinstance(job_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", job_id):
             raise VideoError
