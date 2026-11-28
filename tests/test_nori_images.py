@@ -241,6 +241,28 @@ def test_pollinations_restyle_preserves_subject_with_long_style_prompt():
     assert "woman%20with%20curly%20dark%20hair%20and%20green%20scarf" in requested_urls[0]
 
 
+def test_pollinations_restyle_keeps_full_subject_when_style_is_short():
+    requested_urls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, content=FAKE_JPG)
+
+    long_subject = ("detailed portrait description " * 12) + "TAIL_MARKER"
+    create = AsyncMock(return_value=SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content=long_subject))],
+    ))
+    groq = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            gen = ImageGenerator(http)
+            await gen.restyle(FAKE_JPG, "watercolor", safe_mode=False, groq=groq, vision_model="vision")
+
+    asyncio.run(run())
+    assert "TAIL_MARKER" in requested_urls[0]
+
+
 def test_pollinations_rejects_non_image_response():
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"<html>error</html>")
