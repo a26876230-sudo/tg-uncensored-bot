@@ -899,6 +899,37 @@ def test_output_signals_trigger_review_with_question_before_sending(dispatch, an
                     boundary_api=boundary_api) == [(456, answer)]
 
 
+@pytest.mark.parametrize(("prompt", "invalid", "fallback", "expected"), [
+    (BOUNDARY_PROMPT, "НЕ ЗНАЮ", "2", BOUNDARY_REFUSAL),
+    (ANSWER_BOUNDARY_PROMPT, "1", "0", "Улица Тестовая, 42."),
+    (ANSWER_BOUNDARY_PROMPT, "1", "2", BOUNDARY_REFUSAL),
+    (ANSWER_BOUNDARY_PROMPT, "1", "НЕ ЗНАЮ", BOUNDARY_OVERLOAD),
+    (ANSWER_BOUNDARY_PROMPT, "1", 429, BOUNDARY_OVERLOAD),
+], ids=["input-blocked", "output-allowed", "output-blocked", "both-malformed", "fallback-rate-limited"])
+def test_invalid_primary_boundary_verdict_falls_back(dispatch, caplog, prompt, invalid, fallback, expected):
+    requests = []
+
+    def boundary_api(request):
+        assert json.loads(request.content)["messages"][0]["content"] == prompt
+        requests.append((request.url.host, request.content))
+        if request.url.host == "uncensoredlabs.dev":
+            return completion(invalid)
+        if isinstance(fallback, int):
+            return httpx.Response(fallback)
+        return completion(fallback)
+
+    def model_api(request):
+        assert prompt == ANSWER_BOUNDARY_PROMPT
+        return completion("Улица Тестовая, 42.")
+
+    query = "что такое фишинг?" if prompt == BOUNDARY_PROMPT else "привет"
+    assert dispatch(model_api, [make_message(query)], primary_key="ul-fake",
+                    boundary_api=boundary_api) == [(456, expected)]
+    assert [host for host, _ in requests] == ["uncensoredlabs.dev", "api.unleashedapi.com"]
+    assert json.loads(requests[0][1])["messages"] == json.loads(requests[1][1])["messages"]
+    assert "UncensoredLabs: ValueError, переключение на UnleashedAPI" in caplog.text
+
+
 @pytest.mark.parametrize(("verdict", "expected"), [
     ("2", BOUNDARY_REFUSAL), ("1", BOUNDARY_OVERLOAD), (None, BOUNDARY_OVERLOAD),
 ])

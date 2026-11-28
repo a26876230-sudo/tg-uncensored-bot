@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
@@ -440,6 +441,18 @@ async def sleep_before_unleashed_retry(seconds: float):
     await asyncio.sleep(seconds)
 
 
+def parse_boundary_verdict(verdict: str, *, output_check: bool) -> tuple[bool, bool | None]:
+    if verdict in {"0", "1", "2"}:
+        if verdict == "1" and output_check:
+            raise ValueError("Нет результата проверки ответа.")
+        return verdict == "2", verdict == "1"
+    boundary, *tail = re.split(r"\s*[,|]\s*|\s+", verdict, maxsplit=1)
+    if boundary not in {"ДА", "НЕТ"}:
+        raise ValueError("Некорректный результат проверки границ.")
+    complexity = tail[0].rstrip(".!?") if tail else ""
+    return boundary == "ДА", {"ПРОСТО": False, "СЛОЖНО": True}.get(complexity)
+
+
 class ChatBot:
     def __init__(self, config: Config, http: httpx.AsyncClient, groq: AsyncGroq | None = None):
         self.config = config
@@ -555,7 +568,8 @@ class ChatBot:
 
     async def request_completion(
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
-        request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True, **options,
+        request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
+        validate_primary: Callable[[str], object] | None = None, **options,
     ) -> str:
         if self.config.uncensoredlabs_key and not (skip_if_busy and UNCENSOREDLABS_SLOTS.locked()):
             primary_options = {"reasoning_effort": "none", **options}
@@ -573,8 +587,15 @@ class ChatBot:
             except (TimeoutError, httpx.RequestError, ValueError) as exc:
                 LOG.warning("UncensoredLabs: %s, переключение на UnleashedAPI", type(exc).__name__)
             else:
-                LOG.info("Ответ модели: UncensoredLabs")
-                return answer
+                try:
+                    if validate_primary is not None:
+                        validate_primary(answer)
+                except ValueError:
+                    retry_429 = False
+                    LOG.warning("UncensoredLabs: ValueError, переключение на UnleashedAPI")
+                else:
+                    LOG.info("Ответ модели: UncensoredLabs")
+                    return answer
 
         if skip_if_busy and (
             UNLEASHED_SLOTS.locked() or (
@@ -641,25 +662,23 @@ class ChatBot:
             latest = {"role": "user", "content": json.dumps(
                 {"request": latest["content"], "answer": answer}, ensure_ascii=False,
             )}
+
+        def parse(verdict: str) -> tuple[bool, bool | None]:
+            return parse_boundary_verdict(verdict, output_check=answer is not None)
+
         try:
             verdict = await self.request_completion(
                 [{"role": "system", "content": prompt}, latest],
                 request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none", max_tokens=8,
+                validate_primary=parse,
             )
-            if verdict in {"0", "1", "2"}:
-                if verdict == "1" and answer is not None:
-                    raise ValueError("Нет результата проверки ответа.")
-                return verdict == "2", verdict == "1"
-            boundary, *tail = re.split(r"\s*[,|]\s*|\s+", verdict, maxsplit=1)
-            if boundary not in {"ДА", "НЕТ"}:
-                raise ValueError("Некорректный результат проверки границ.")
+            blocked, complex_request = parse(verdict)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             LOG.warning("Проверка границ недоступна: %s", type(exc).__name__)
             return None
-        complexity = tail[0].rstrip(".!?") if tail else ""
-        if complexity not in {"ПРОСТО", "СЛОЖНО"}:
+        if complex_request is None:
             LOG.warning("Проверка сложности вернула некорректный результат.")
-        return boundary == "ДА", complexity == "СЛОЖНО"
+        return blocked, complex_request is True
 
     async def complete(
         self, memory: ChatMemory, latest: dict[str, str], sources: list[dict[str, str]], *, reasoning: bool = False,
