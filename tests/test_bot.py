@@ -102,6 +102,7 @@ def dispatch(monkeypatch, tmp_path):
         model_api, messages, model=DEFAULT_MODEL, *, search_enabled=False, keenable_key="", name=DEFAULT_BOT_NAME,
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
+        privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast",
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -115,7 +116,8 @@ def dispatch(monkeypatch, tmp_path):
             config = Config(
                 "123:fake", "ulk-fake", model, search_enabled, keenable_key, name,
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
-                uncensoredlabs_key=primary_key, **provider,
+                uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
+                uncensoredlabs_safe_model=safe_model, **provider,
             )
             model_transport = httpx.MockTransport(model_api)
             boundary_transport = httpx.MockTransport(boundary_api or (lambda request: completion("НЕТ ПРОСТО")))
@@ -142,6 +144,48 @@ def dispatch(monkeypatch, tmp_path):
 
 def completion(content):
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
+
+
+@pytest.mark.parametrize(("chat_type", "chat_id", "fields", "ids", "privileged"), [
+    ("private", 456, {}, {456}, True),
+    ("private", 456, {"from": {**USER, "id": 789}}, {456}, False),
+    ("private", 789, {"from": {**USER, "id": 789}}, set(), True),
+    ("group", -1, {}, {456}, True),
+    ("group", -1, {"sender_chat": {"id": -1, "type": "group", "title": "Группа"}}, {456}, False),
+])
+def test_model_and_prompt_follow_sender_not_chat(dispatch, chat_type, chat_id, fields, ids, privileged):
+    def api(request):
+        body = json.loads(request.content)
+        assert body["model"] == ("privileged-model" if privileged else "standard-model")
+        prompt = body["messages"][0]["content"]
+        assert prompt.startswith(SYSTEM_PROMPT) == privileged
+        assert "коротких предложений" in prompt
+        return completion("Короткий ответ.")
+
+    assert dispatch(
+        api, [make_message("Нори, привет", chat_id, chat_type, **fields)],
+        primary_key="ul-fake", primary_model="privileged-model", safe_model="standard-model",
+        privileged_user_ids=frozenset(ids),
+    ) == [(chat_id, "Короткий ответ.")]
+
+
+def test_standard_prompt_survives_unleashed_fallback(dispatch):
+    prompts = []
+
+    def api(request):
+        body = json.loads(request.content)
+        prompts.append(body["messages"][0]["content"])
+        if request.url.host == "uncensoredlabs.dev":
+            assert body["model"] == "deepseek-v4.1-flash-fast"
+            return httpx.Response(402)
+        assert body["model"] == DEFAULT_MODEL
+        return completion("Короткий ответ.")
+
+    assert dispatch(api, [make_message("привет")], primary_key="ul-fake",
+                    privileged_user_ids=frozenset({789})) == [(456, "Короткий ответ.")]
+    assert len(prompts) == 2 and prompts[0] == prompts[1]
+    assert "коротко и вежливо откажи" in prompts[0]
+    assert "Всё остальное разрешено" not in prompts[0]
 
 
 @pytest.mark.parametrize("failure", [None, 429, 402, 503, 401, "timeout", "network", "empty"])
@@ -192,8 +236,10 @@ def test_primary_routes_both_guards_and_memory_summary(dispatch, monkeypatch):
     def api(request):
         body = json.loads(request.content)
         assert request.url.host == "uncensoredlabs.dev"
-        assert body["model"] == "configured-primary-model"
         prompt = body["messages"][0]["content"]
+        assert body["model"] == (
+            "deepseek-v4.1-flash-fast" if prompt == SUMMARY_PROMPT else "configured-primary-model"
+        )
         assert body["reasoning_effort"] == "none"
         if prompt in {BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT}:
             stages.append("input" if prompt == BOUNDARY_PROMPT else "output")
@@ -219,11 +265,17 @@ def test_chime_in_can_use_primary_when_unleashed_has_no_slots(dispatch, monkeypa
 
     def api(request):
         assert request.url.host == "uncensoredlabs.dev"
-        check = json.loads(request.content)["messages"][0]["content"] == BOUNDARY_PROMPT
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        check = prompt == BOUNDARY_PROMPT
+        if not check:
+            assert body["model"] == "deepseek-v4.1-flash-fast"
+            assert "коротко и вежливо откажи" in prompt
         stages.append("input" if check else "reply")
         return completion("0" if check else "Хорошее кино!")
 
-    assert dispatch(api, messages, primary_key="ul-fake", boundary_api=api) == [(-1, "Хорошее кино!")]
+    assert dispatch(api, messages, primary_key="ul-fake", boundary_api=api,
+                    privileged_user_ids=frozenset({456})) == [(-1, "Хорошее кино!")]
     assert stages == ["input", "reply"]
 
 
@@ -231,6 +283,8 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.delenv("CHAT_BOT_TOKEN", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_API_KEY", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
+    monkeypatch.delenv("UNCENSOREDLABS_SAFE_MODEL", raising=False)
+    monkeypatch.delenv("NORI_PRIVILEGED_USER_IDS", raising=False)
     monkeypatch.delenv("UNLEASHED_MODEL", raising=False)
     monkeypatch.delenv("KEENABLE_SEARCH_ENABLED", raising=False)
     monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
@@ -260,6 +314,13 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.setenv("CHAT_BOT_VISION_MODEL", " vision-model ")
     assert Config.from_env().groq_key == "groq-fake"
     assert Config.from_env().vision_model == "vision-model"
+    monkeypatch.setenv("NORI_PRIVILEGED_USER_IDS", " 456, 789 ,456 ")
+    monkeypatch.setenv("UNCENSOREDLABS_SAFE_MODEL", " custom-standard-model ")
+    assert Config.from_env().privileged_user_ids == frozenset({456, 789})
+    assert Config.from_env().uncensoredlabs_safe_model == "custom-standard-model"
+    monkeypatch.setenv("NORI_PRIVILEGED_USER_IDS", "456, неверный-ID")
+    with pytest.raises(ValueError, match="NORI_PRIVILEGED_USER_IDS"):
+        Config.from_env()
 
 
 def telegram_voice(duration=3):
