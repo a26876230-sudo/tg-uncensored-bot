@@ -12,11 +12,14 @@ def test_fal_client_does_not_follow_queue_link_to_other_host():
     requests = []
 
     def api(request):
-        requests.append(str(request.url))
+        requests.append((request.method, str(request.url)))
+        if request.method == "PUT":
+            return httpx.Response(200)
         return httpx.Response(200, json={
             "request_id": "mock-job",
             "response_url": "https://elsewhere.example/requests/mock-job",
             "status_url": "https://elsewhere.example/requests/mock-job/status",
+            "cancel_url": "https://elsewhere.example/requests/mock-job/cancel",
         })
 
     async def generate():
@@ -25,7 +28,49 @@ def test_fal_client_does_not_follow_queue_link_to_other_host():
 
     with pytest.raises(VideoError):
         asyncio.run(generate())
-    assert requests == [f"https://queue.fal.run/{DEFAULT_VIDEO_MODEL}"]
+    endpoint = f"https://queue.fal.run/{DEFAULT_VIDEO_MODEL}"
+    assert requests == [("POST", endpoint), ("PUT", endpoint + "/requests/mock-job/cancel")]
+
+
+@pytest.mark.parametrize("failure", ["timeout", "status", "cancelled"])
+def test_fal_abandoned_job_is_cancelled(failure, monkeypatch, caplog):
+    job = "https://queue.fal.run/fal-ai/wan/requests/mock-job"
+    requests = []
+    monkeypatch.setattr("nori_video.VIDEO_TIMEOUT", 0.05 if failure == "timeout" else 15)
+
+    async def generate():
+        status_requested = asyncio.Event()
+
+        async def api(request):
+            requests.append((request.method, str(request.url)))
+            assert request.headers["Authorization"] == "Key test-key"
+            if request.method == "POST":
+                return httpx.Response(200, json={
+                    "request_id": "mock-job", "response_url": job,
+                    "status_url": job + "/status", "cancel_url": job + "/cancel",
+                })
+            if request.method == "PUT":
+                return httpx.Response(503 if failure == "status" else 200)
+            status_requested.set()
+            if failure == "status":
+                return httpx.Response(200, json={"status": "UNEXPECTED"})
+            await asyncio.Event().wait()
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as client:
+            task = asyncio.create_task(generate_video(client, "test-key", DEFAULT_VIDEO_MODEL, "кот", strict=True))
+            if failure == "cancelled":
+                await status_requested.wait()
+                task.cancel()
+            await task
+
+    expected = {"timeout": TimeoutError, "status": VideoError, "cancelled": asyncio.CancelledError}[failure]
+    with pytest.raises(expected):
+        asyncio.run(generate())
+    assert requests == [
+        ("POST", f"https://queue.fal.run/{DEFAULT_VIDEO_MODEL}"), ("GET", job + "/status"), ("PUT", job + "/cancel"),
+    ]
+    if failure == "status":
+        assert "Не удалось отменить задание fal.ai: HTTPStatusError" in caplog.text
 
 
 def test_review_samples_video_and_removes_audio(tmp_path):
