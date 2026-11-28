@@ -76,6 +76,7 @@ def test_parse_image_intent_matches_expected_requests(query, has_photo, expected
 @pytest.mark.parametrize(("query", "has_photo"), [
     ("нарисуй котика", False),
     ("сделай арт голой девушки из точек и скобок", False),
+    ("сделай арт с помощью точек и скобок", False),
     ("нарисуй картинку на python matplotlib", False),
     ("что на фото?", True),
     ("переведи текст с картинки", True),
