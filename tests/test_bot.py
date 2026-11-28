@@ -674,6 +674,11 @@ def test_group_accepts_tag_after_a_slash_command_quoted_as_code(dispatch):
     assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")]
 
 
+def test_group_accepts_question_ending_in_name_before_followup_context(dispatch):
+    message = make_message("Как думаешь, Нори?\nЭто про наш вчерашний разговор.", -1, "group")
+    assert dispatch(lambda request: completion("ответ"), [message]) == [(-1, "ответ")]
+
+
 def test_caps_oversized_model_reply_at_three_short_bubbles(dispatch):
     prompts = []
     long_reply = "🙂" * 2049

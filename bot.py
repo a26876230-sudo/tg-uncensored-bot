@@ -489,7 +489,7 @@ class ChatBot:
         self.name_pattern = re.compile(rf"(?<!\w){re.escape(config.name.casefold())}(?!\w)")
         self.name_address_patterns = (
             re.compile(rf"^[ \t]*({name})(?=[ \t]*[,!?:…–—]|\s*\Z)", re.IGNORECASE | re.MULTILINE),
-            re.compile(rf",[ \t]*({name})(?=[ \t]*[!?]+\s*\Z)", re.IGNORECASE),
+            re.compile(rf",[ \t]*({name})(?=[ \t]*[!?]+[ \t]*$)", re.IGNORECASE | re.MULTILINE),
         )
         self.store = MemoryStore(config.db_path)
         self.memories = self.store.load()
