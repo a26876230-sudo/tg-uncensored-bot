@@ -1035,13 +1035,6 @@ class ChatBot:
         command_query = None
         if command and (not command[1] or command[1].casefold() == username.casefold()):
             command_query = AddressedQuery(command[2], speak=voice_command is not None, video=video_command is not None)
-        if message.chat.type == ChatType.PRIVATE:
-            return command_query or AddressedQuery(query)
-
-        replied = message.reply_to_message
-        replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
-        if message.forward_origin:
-            return AddressedQuery(query) if replied_to_bot else None
         entities = message.entities if message.text else message.caption_entities
         literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
 
@@ -1050,6 +1043,15 @@ class ChatBot:
 
         start = len(text) - len(text.lstrip())
         visible_start = not overlaps_entities(start, start + 1, literals)
+        if message.chat.type == ChatType.PRIVATE:
+            if video_command and not visible_start:
+                return AddressedQuery(query)
+            return command_query or AddressedQuery(query)
+
+        replied = message.reply_to_message
+        replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
+        if message.forward_origin:
+            return AddressedQuery(query) if replied_to_bot else None
         if command and visible_start:
             return command_query
         if replied_to_bot:

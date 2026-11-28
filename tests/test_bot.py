@@ -224,6 +224,18 @@ def test_video_ignores_unaddressed_group_intent_and_commands_for_other_bot(dispa
     ], fal_key="fal-test") == []
 
 
+@pytest.mark.parametrize("kind", ["blockquote", "expandable_blockquote", "code", "pre"])
+def test_private_video_command_inside_literal_entity_is_not_dispatched(dispatch, kind):
+    text = "  /video кот"
+    entity = {"type": kind, "offset": 2, "length": len(text) - 2}
+
+    def api(request):
+        assert request.url.host == "api.unleashedapi.com"
+        return completion("Обычный ответ")
+
+    assert dispatch(api, [make_message(text, entities=[entity])], fal_key="fal-test") == [(456, "Обычный ответ")]
+
+
 def test_addressed_video_with_no_key(dispatch):
     def api(request):
         pytest.fail(f"unexpected API request: {request.url}")
