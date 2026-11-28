@@ -747,20 +747,21 @@ class ChatBot:
             LOG.warning("Строгий режим недоступен: не задан UNCENSOREDLABS_API_KEY.")
             raise ValueError("Для строгого режима требуется UNCENSOREDLABS_API_KEY.")
 
-        if skip_if_busy and (
-            UNLEASHED_SLOTS.locked() or (
-                self.config.uncensoredlabs_key and time.monotonic() < self.quota_cooldown_until
-            )
-        ):
+        unleashed_on_cooldown = (
+            skip_if_busy and self.config.uncensoredlabs_key and time.monotonic() < self.quota_cooldown_until
+        )
+        if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:
             raise UnleashedBusy
         try:
+            if unleashed_on_cooldown:
+                raise UnleashedBusy
             answer = await self.request_unleashed(
                 messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
                 skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
             )
             if self.config.kaminet_key and validate is not None:
                 validate(answer)
-        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+        except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
             if not self.config.kaminet_key or primary_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
                 raise
             failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__

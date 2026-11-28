@@ -1957,6 +1957,38 @@ def test_chime_in_uses_same_bubbles_without_replying_to_other_messages(dispatch,
     assert dispatch(reply, messages) == [(-1, "Хорошее кино!"), (-1, "Концовка особенно.")]
 
 
+def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
+    messages.append(make_message(CHIME_TEXT, -1, "group"))
+    calls = []
+    draft = "Улица Тестовая, 42."
+
+    def api(request):
+        host = request.url.host
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        stage = {BOUNDARY_PROMPT: "input", ANSWER_BOUNDARY_PROMPT: "output"}.get(prompt, "draft")
+        calls.append((stage, host))
+        if host == "uncensoredlabs.dev":
+            return httpx.Response(503)
+        if host == "api.unleashedapi.com":
+            assert stage == "input"
+            return httpx.Response(429)
+        assert host == "ai.kaminet.xyz"
+        if stage == "output":
+            assert json.loads(body["messages"][-1]["content"])["answer"] == draft
+        return completion(draft if stage == "draft" else "0")
+
+    sent = dispatch(api, messages, boundary_api=api, primary_key="ul-fake", kaminet_key="ka-fake")
+    assert calls == [
+        ("input", "uncensoredlabs.dev"), ("input", "api.unleashedapi.com"), ("input", "ai.kaminet.xyz"),
+        ("draft", "uncensoredlabs.dev"), ("draft", "ai.kaminet.xyz"),
+        ("output", "uncensoredlabs.dev"), ("output", "ai.kaminet.xyz"),
+    ]
+    assert sent == [(-1, draft)]
+
+
 @pytest.mark.parametrize("outcome", ["blocked", "invalid", "classifier 429", "reply 429"])
 def test_chime_in_stays_silent_on_boundary_or_model_failure(dispatch, monkeypatch, outcome):
     clock = 0
