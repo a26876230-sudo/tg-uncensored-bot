@@ -236,8 +236,8 @@ REASONING_SIGNALS = re.compile(
 
 
 SAFE_EXPLICIT_ASCII_SIGNALS = tuple(re.compile(pattern, re.IGNORECASE) for pattern in (
-    r"\(\s*[.oо0°*•]\s*\)\s*\(\s*[.oо0°*•]\s*\)",
-    r"\(\s*[.oо0°*•]\s*[yvу]\s*[.oо0°*•]\s*\)",
+    r"\(\s*[.oо°*•]\s*\)\s*\(\s*[.oо°*•]\s*\)",
+    r"\(\s*[.oо°*•]\s*[yvу]\s*[.oо°*•]\s*\)",
     r"\(\s*_+\s*[yvу]\s*_+\s*\)",
     r"(?<!\w)[8b][=—~-]{2,}[d>3](?!\w)",
     r"(?<!\w)[cс][=—~-]{2,}3(?!\w)",
@@ -850,10 +850,11 @@ class ChatBot:
     ) -> str | None:
         refusal = SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL
         text = (f"{query}\n{quote}" if quote else query).casefold()
-        if safe_mode and any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS):
-            return None if spontaneous else refusal
         if (spontaneous or has_media or matches_signal_groups(text, BOUNDARY_SIGNALS)
-                or (safe_mode and matches_signal_groups(text, SAFE_INPUT_SIGNALS))):
+                or (safe_mode and (
+                    matches_signal_groups(text, SAFE_INPUT_SIGNALS)
+                    or any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
+                ))):
             verdict = await self.classify_message(latest, skip_if_busy=spontaneous, safe_mode=safe_mode)
             if verdict is None:
                 return None

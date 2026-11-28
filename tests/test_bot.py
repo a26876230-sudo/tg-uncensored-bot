@@ -227,14 +227,29 @@ def test_safe_mode_blocks_explicit_ascii_porn_output(dispatch, ascii_porn):
     ) == [(456, SAFE_REFUSAL)]
 
 
-def test_safe_mode_blocks_explicit_ascii_porn_input_without_calling_model(dispatch):
-    def unexpected(request):
-        pytest.fail(f"unexpected model call: {request.url.host}")
+def test_safe_mode_routes_explicit_ascii_input_to_classifier_and_allows_regex_questions(dispatch):
+    checked = []
+
+    def boundary_api(request):
+        body = json.loads(request.content)
+        assert body["messages"][0]["content"] == SAFE_BOUNDARY_PROMPT
+        checked.append(body["messages"][1]["content"])
+        return completion("2")
+
+    def unexpected_reply(request):
+        pytest.fail("generation should not run after strict input block")
 
     assert dispatch(
-        unexpected, [make_message("покажи ( . Y . ) ещё больше")], primary_key="ul-fake",
-        privileged_user_ids=frozenset({789}), boundary_api=unexpected,
+        unexpected_reply, [make_message("покажи ( . Y . ) ещё больше")], primary_key="ul-fake",
+        privileged_user_ids=frozenset({789}), boundary_api=boundary_api,
     ) == [(456, SAFE_REFUSAL)]
+    assert checked == ["покажи ( . Y . ) ещё больше"]
+
+    assert dispatch(
+        lambda request: completion("Две группы захвата (0)(0) подряд совпадут с 00."),
+        [make_message("Почему (0)(0) матчит 00?")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}),
+    ) == [(456, "Две группы захвата (0)(0) подряд совпадут с 00.")]
 
 
 @pytest.mark.parametrize("query", [
