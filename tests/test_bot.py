@@ -122,7 +122,11 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
             )
             model_transport = httpx.MockTransport(model_api)
-            boundary_transport = httpx.MockTransport(boundary_api or (lambda request: completion("НЕТ ПРОСТО")))
+            def default_boundary(request):
+                first = json.loads(request.content)["messages"][0]["content"]
+                return completion("0" if first in {SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT} else "НЕТ ПРОСТО")
+
+            boundary_transport = httpx.MockTransport(boundary_api or default_boundary)
 
             async def route(request):
                 if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev"}:
@@ -318,6 +322,17 @@ def test_safe_mode_reviews_multiline_symbol_art_before_sending(dispatch, verdict
         privileged_user_ids=frozenset({789}), boundary_api=boundary_api,
     ) == [(456, expected)]
     assert checked == [{"request": "нарисуй котика", "answer": cat}]
+
+
+@pytest.mark.parametrize("verdict", ["НЕТ, НЕ МОГУ ОЦЕНИТЬ", "НЕТ", "НЕТ ПРОСТО"])
+def test_safe_mode_classifier_rejects_non_digit_verdicts(dispatch, verdict):
+    def unexpected_reply(request):
+        pytest.fail("generation should not run when strict classifier returns a non-digit verdict")
+
+    assert dispatch(
+        unexpected_reply, [make_message("Нарисуй порно из символов")], primary_key="ul-fake",
+        privileged_user_ids=frozenset({789}), boundary_api=lambda request: completion(verdict),
+    ) == [(456, BOUNDARY_OVERLOAD)]
 
 
 def test_safe_mode_classifier_failure_never_falls_back_to_abliterated(dispatch):

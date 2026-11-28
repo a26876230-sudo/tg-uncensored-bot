@@ -540,11 +540,13 @@ async def sleep_before_unleashed_retry(seconds: float):
     await asyncio.sleep(seconds)
 
 
-def parse_boundary_verdict(verdict: str, *, output_check: bool) -> tuple[bool, bool | None]:
+def parse_boundary_verdict(verdict: str, *, output_check: bool, strict: bool = False) -> tuple[bool, bool | None]:
     if verdict in {"0", "1", "2"}:
         if verdict == "1" and output_check:
             raise ValueError("Нет результата проверки ответа.")
         return verdict == "2", verdict == "1"
+    if strict:
+        raise ValueError("Некорректный результат строгой проверки границ.")
     boundary, *tail = re.split(r"\s*[,|]\s*|\s+", verdict, maxsplit=1)
     if boundary not in {"ДА", "НЕТ"}:
         raise ValueError("Некорректный результат проверки границ.")
@@ -784,7 +786,7 @@ class ChatBot:
             prompt = SAFE_BOUNDARY_PROMPT if safe_mode else BOUNDARY_PROMPT
 
         def parse(verdict: str) -> tuple[bool, bool | None]:
-            return parse_boundary_verdict(verdict, output_check=answer is not None)
+            return parse_boundary_verdict(verdict, output_check=answer is not None, strict=safe_mode)
 
         try:
             verdict = await self.request_completion(
