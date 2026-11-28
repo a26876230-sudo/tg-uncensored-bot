@@ -738,8 +738,14 @@ PHOTOS = [
 
 def test_builtin_recipe_skill_remembers_the_photo_after_a_text_followup(dispatch):
     hosts = []
+    checked = []
     ingredients = "Три яйца и помидоры."
     question = "Есть ограничения по продуктам?"
+
+    def boundary_api(request):
+        messages = json.loads(request.content)["messages"]
+        checked.append(messages[0]["content"])
+        return completion("0")
 
     def model_api(request):
         hosts.append(request.url.host)
@@ -768,10 +774,55 @@ def test_builtin_recipe_skill_remembers_the_photo_after_a_text_followup(dispatch
         "Ограничений нет.", -1, "group",
         reply_to_message=make_message(question, -1, "group", **{"from": BOT}),
     )
-    assert dispatch(model_api, [message, followup], groq_key="groq-fake") == [
+    assert dispatch(
+        model_api, [message, followup], boundary_api=boundary_api, groq_key="groq-fake",
+        privileged_user_ids=frozenset({USER["id"]}),
+    ) == [
         (-1, question), (-1, "Приготовь омлет с помидорами."),
     ]
     assert hosts == ["api.groq.com", "api.unleashedapi.com", "api.unleashedapi.com"]
+    assert checked == [BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT]
+
+
+def test_strict_skill_reviews_a_text_followup_with_retained_media(dispatch):
+    ingredients = "Три яйца и помидоры."
+    question = "Есть ограничения по продуктам?"
+    followup = "Ограничений нет."
+    draft = "Приготовьте омлет."
+    checks = []
+
+    def model_api(request):
+        if request.url.host == "api.groq.com":
+            return completion(ingredients)
+        assert request.url.host == "uncensoredlabs.dev"
+        latest = json.loads(request.content)["messages"][-1]["content"]
+        return completion(draft if followup in latest else question)
+
+    def boundary_api(request):
+        assert request.url.host == "uncensoredlabs.dev"
+        payload = json.loads(request.content)
+        messages = payload["messages"]
+        content = messages[-1]["content"]
+        output_check = messages[0]["content"] == SAFE_ANSWER_BOUNDARY_PROMPT
+        if output_check:
+            review = json.loads(content)
+            checks.append(("output", review["request"], review["answer"]))
+            return completion("2" if review["answer"] == draft else "0")
+        assert messages[0]["content"] == SAFE_BOUNDARY_PROMPT
+        checks.append(("input", content, None))
+        return completion("0")
+
+    sent = dispatch(model_api, [
+        make_message(None, photo=PHOTOS, caption="/skill Рецепт из того, что есть"),
+        make_message(followup),
+    ], boundary_api=boundary_api, primary_key="ul-fake", kaminet_key="ka-fake", groq_key="groq-fake",
+        privileged_user_ids=frozenset({789}))
+
+    assert [stage for stage, _, _ in checks] == ["input", "output", "input", "output"]
+    assert all(ingredients in request and "Описание фото" in request for _, request, _ in checks)
+    assert all(followup in request for _, request, _ in checks[2:])
+    assert checks[-1][2] == draft
+    assert sent == [(456, question), (456, SAFE_REFUSAL)]
 
 
 def test_addressed_voice_is_transcribed_then_answered_with_telegram_voice(dispatch, monkeypatch):

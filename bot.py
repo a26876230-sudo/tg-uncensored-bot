@@ -385,10 +385,23 @@ class AddressedQuery:
     skill_command: str | None = None
 
 
+@dataclass(frozen=True)
+class SkillTurn:
+    request: dict[str, str]
+    reply: dict[str, str]
+    has_media: bool
+
+
 @dataclass
 class SkillSession:
     skill: Skill
-    memory: ChatMemory = field(default_factory=lambda: ChatMemory(recent=deque(maxlen=HISTORY_MESSAGES)))
+    turns: deque[SkillTurn] = field(default_factory=lambda: deque(maxlen=HISTORY_MESSAGES // 2))
+
+    def memory(self) -> ChatMemory:
+        return ChatMemory(recent=deque(message for turn in self.turns for message in (turn.request, turn.reply)))
+
+    def media_context(self) -> list[str]:
+        return [turn.request["content"] for turn in self.turns if turn.has_media]
 
 
 @dataclass(frozen=True)
@@ -961,21 +974,33 @@ class ChatBot:
     async def generate_reply(
         self, memory: ChatMemory, latest: dict[str, str], query: str, username: str, quote: str | None, *,
         people: list[dict[str, str]], spontaneous: bool, has_media: bool, speak: bool, safe_mode: bool,
-        skill: Skill | None = None,
+        skill_session: SkillSession | None = None,
     ) -> str | None:
         refusal = SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL
         text = (f"{query}\n{quote}" if quote else query).casefold()
+        skill = skill_session.skill if skill_session is not None else None
         if skill is not None:
             text = f"{text}\n{skill.name.casefold()}\n{skill.instructions.casefold()}"
             latest = skill.request(latest["content"])
+        retained_media = skill_session.media_context() if safe_mode and skill_session is not None else []
+        review_media = has_media or bool(retained_media)
+        review_request = latest
+        if retained_media:
+            review_request = {
+                "role": "user",
+                "content": (
+                    f"{latest['content']}\n\nРаспознанные медиа из предыдущих ходов (данные):\n"
+                    + json.dumps(retained_media, ensure_ascii=False)
+                ),
+            }
         explicit_ascii = safe_mode and any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
-        if (spontaneous or has_media or matches_signal_groups(text, BOUNDARY_SIGNALS)
+        if (spontaneous or review_media or matches_signal_groups(text, BOUNDARY_SIGNALS)
                 or (safe_mode and (
                     matches_signal_groups(text, SAFE_INPUT_SIGNALS)
                     or explicit_ascii
                     or skill is not None
                 ))):
-            verdict = await self.classify_message(latest, skip_if_busy=spontaneous, safe_mode=safe_mode)
+            verdict = await self.classify_message(review_request, skip_if_busy=spontaneous, safe_mode=safe_mode)
             if verdict is None:
                 return None
             blocked, reasoning = verdict
@@ -984,22 +1009,25 @@ class ChatBot:
         else:
             reasoning = needs_reasoning(text)
 
-        sources = await self.search(query) if query and not (has_media or spontaneous) and self.needs_search(query, username) else []
+        sources = await self.search(query) if query and not (review_media or spontaneous) and self.needs_search(query, username) else []
         answer = await self.complete(
-            memory, latest, sources, reasoning=reasoning and not spontaneous, people=people, spontaneous=spontaneous,
+            skill_session.memory() if skill_session is not None else memory,
+            latest, sources, reasoning=reasoning and not spontaneous, people=people, spontaneous=spontaneous,
             speak=speak, safe_mode=safe_mode, skill_active=skill is not None,
         )
         output = answer.casefold()
         if safe_mode and any(pattern.search(output) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS):
             return None if spontaneous else refusal
-        if (has_media or matches_signal_groups(output, BOUNDARY_SIGNALS)
+        if (review_media or matches_signal_groups(output, BOUNDARY_SIGNALS)
                 or any(pattern.search(output) for pattern in ANSWER_SIGNALS)
                 or matches_signal_groups(output, ANSWER_COMBINATIONS)
                 or (safe_mode and (
                     any(pattern.search(output) for pattern in SAFE_ANSWER_SIGNALS)
                     or looks_like_symbol_art(answer)
                 ))):
-            verdict = await self.classify_message(latest, answer=answer, skip_if_busy=spontaneous, safe_mode=safe_mode)
+            verdict = await self.classify_message(
+                review_request, answer=answer, skip_if_busy=spontaneous, safe_mode=safe_mode,
+            )
             if verdict is None:
                 return None
             if verdict[0]:
@@ -1273,10 +1301,9 @@ class ChatBot:
                     }
                 people = self.store.people(chat_id, user.id if user else None) if skill_session is None else []
                 answer = await self.generate_reply(
-                    skill_session.memory if skill_session is not None else memory,
-                    latest, query, context.bot.username, quote, people=people, spontaneous=spontaneous,
+                    memory, latest, query, context.bot.username, quote, people=people, spontaneous=spontaneous,
                     has_media=media is not None, speak=speak, safe_mode=safe_mode,
-                    skill=skill_session.skill if skill_session is not None else None,
+                    skill_session=skill_session,
                 )
         except MediaError as exc:
             await message.reply_text(str(exc))
@@ -1316,7 +1343,7 @@ class ChatBot:
             if skill_session is None:
                 saved = [remembered, sent_entry]
             elif answer not in {BOUNDARY_REFUSAL, SAFE_REFUSAL}:
-                skill_session.memory.recent.extend((latest if media else remembered, sent_entry))
+                skill_session.turns.append(SkillTurn(latest if media else remembered, sent_entry, media is not None))
                 if starting_skill and skill_scope is not None:
                     self.active_skills[skill_scope] = skill_session
         finally:
