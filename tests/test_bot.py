@@ -14,7 +14,7 @@ from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
     DEFAULT_BOT_NAME, DEFAULT_MODEL, SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
-    SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
+    SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT, VIDEO_BOUNDARY_PROMPT,
     ChatBot, ChatMemory, Config, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
 )
@@ -52,7 +52,10 @@ def dispatch(monkeypatch, tmp_path):
         if endpoint == "getMe":
             result = BOT
         elif endpoint == "sendChatAction":
-            assert request_data.parameters["action"] == "typing"
+            if request_data.parameters["action"] == "upload_video":
+                effects.append((endpoint, "upload_video"))
+            else:
+                assert request_data.parameters["action"] == "typing"
             if typing_callback:
                 typing_callback()
             result = True
@@ -74,6 +77,13 @@ def dispatch(monkeypatch, tmp_path):
             upload = request_data.multipart_data["voice"]
             assert upload[:2] == ("nori.mp3", b"synthetic mp3")
             sent.append((params["chat_id"], "<voice>"))
+            result = make_message("", params["chat_id"], **{"from": BOT})
+        elif endpoint == "sendVideo":
+            params = request_data.parameters
+            upload = request_data.multipart_data["video"]
+            assert upload[0] == "nori.mp4"
+            effects.append((endpoint, upload[1]))
+            sent.append((params["chat_id"], "<video>"))
             result = make_message("", params["chat_id"], **{"from": BOT})
         elif endpoint == "setMessageReaction":
             params = request_data.parameters
@@ -105,7 +115,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None,
+        kaminet_key="", kaminet_models=None, fal_key="", running=False,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -121,7 +131,7 @@ def dispatch(monkeypatch, tmp_path):
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, fal_key=fal_key, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -142,15 +152,188 @@ def dispatch(monkeypatch, tmp_path):
 
             application = build_application(config, httpx.MockTransport(route))
             async with application:
-                for index, message in enumerate(messages):
-                    data = {"update_id": index, "message": message}
-                    await application.process_update(Update.de_json(data, application.bot))
+                if running:
+                    await application.start()
+                try:
+                    for index, message in enumerate(messages):
+                        data = {"update_id": index, "message": message}
+                        await application.process_update(Update.de_json(data, application.bot))
+                finally:
+                    if running:
+                        await application.stop()
             await application.post_shutdown(application)
 
         asyncio.run(process())
         return sent
 
     return run
+
+
+VIDEO_JOB = "https://queue.fal.run/fal-ai/wan/requests/mock-job"
+VIDEO_CDN = "https://v3.fal.media/files/example.mp4"
+MOCK_MP4 = b"\x00\x00\x00\x18ftypmp42"
+
+
+def video_job(request, *, strict, prompt):
+    if request.method == "POST":
+        assert request.url.path == "/fal-ai/wan/v2.2-a14b/text-to-video"
+        assert json.loads(request.content) == {
+            "prompt": prompt, "enable_safety_checker": strict, "enable_output_safety_checker": strict,
+        }
+        assert request.headers["Authorization"] == "Key fal-test"
+        return httpx.Response(200, json={
+            "request_id": "mock-job", "response_url": VIDEO_JOB, "status_url": VIDEO_JOB + "/status",
+        })
+    if str(request.url) == VIDEO_JOB + "/status":
+        assert request.headers["Authorization"] == "Key fal-test"
+        return httpx.Response(200, json={"status": "COMPLETED"})
+    if str(request.url) == VIDEO_JOB:
+        assert request.headers["Authorization"] == "Key fal-test"
+        return httpx.Response(200, json={"video": {"url": VIDEO_CDN}})
+    assert str(request.url) == VIDEO_CDN
+    assert "Authorization" not in request.headers
+    return httpx.Response(200, content=MOCK_MP4)
+
+
+@pytest.mark.parametrize(("text", "chat_type"), [
+    ("/video кот", "private"),
+    ("сгенерируй видео: кот", "private"),
+    ("/video@chat_bot кот", "supergroup"),
+    ("Нори! Сделай видео — кот", "supergroup"),
+])
+def test_addressed_video_for_privileged_user(dispatch, text, chat_type):
+    async def api(request):
+        await asyncio.sleep(0)
+        return video_job(request, strict=False, prompt="кот")
+
+    effects = []
+    assert dispatch(
+        api, [make_message(text, chat_type=chat_type)], fal_key="fal-test", observed=effects,
+        privileged_user_ids=frozenset({USER["id"]}),
+    ) == [(456, "<video>")]
+    assert effects == [("sendChatAction", "upload_video"), ("sendVideo", MOCK_MP4)]
+
+
+def test_video_ignores_unaddressed_group_intent_and_commands_for_other_bot(dispatch):
+    def api(request):
+        pytest.fail(f"unexpected API request: {request.url}")
+
+    assert dispatch(api, [
+        make_message("Сделай видео: кот", chat_type="supergroup"),
+        make_message("/video@other_bot кот", chat_type="supergroup"),
+    ], fal_key="fal-test") == []
+
+
+def test_addressed_video_with_no_key(dispatch):
+    def api(request):
+        pytest.fail(f"unexpected API request: {request.url}")
+
+    assert dispatch(api, [make_message("/video кот")]) == [(456, "Генерация видео пока недоступна.")]
+
+
+def test_privileged_video_keeps_existing_hard_boundary(dispatch):
+    def boundary(request):
+        assert json.loads(request.content)["messages"][0]["content"] == BOUNDARY_PROMPT
+        return completion("2")
+
+    def api(request):
+        pytest.fail(f"unexpected API request: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/video террор")], fal_key="fal-test", boundary_api=boundary,
+        privileged_user_ids=frozenset({USER["id"]}),
+    ) == [(456, BOUNDARY_REFUSAL)]
+
+
+@pytest.mark.parametrize(("ids", "anonymous"), [
+    (frozenset(), False), (frozenset({111}), False), (frozenset({USER["id"]}), True),
+])
+def test_strict_video_checks_prompt_and_actual_frames(dispatch, monkeypatch, ids, anonymous):
+    calls = []
+    review = AsyncMock(return_value=(b"silent MP4", [b"first frame", b"second frame"]))
+    monkeypatch.setattr("bot.prepare_video_review", review)
+
+    def boundary(request):
+        calls.append("prompt")
+        assert request.url.host == "uncensoredlabs.dev"
+        assert json.loads(request.content)["messages"][-1]["content"] == "кот"
+        return completion("0")
+
+    def api(request):
+        if request.url.host != "uncensoredlabs.dev":
+            calls.append("fal")
+            return video_job(request, strict=True, prompt="кот")
+        calls.append("frames")
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-v4.1-flash-fast"
+        assert body["messages"][0]["content"] == VIDEO_BOUNDARY_PROMPT
+        images = body["messages"][-1]["content"][1:]
+        assert [part["image_url"]["url"] for part in images] == [
+            "data:image/png;base64,Zmlyc3QgZnJhbWU=", "data:image/png;base64,c2Vjb25kIGZyYW1l",
+        ]
+        return completion("0")
+
+    sender = {"sender_chat": {"id": -1, "type": "supergroup", "title": "Group"}} if anonymous else {}
+    effects = []
+    assert dispatch(
+        api, [make_message("/video кот", chat_type="supergroup", **sender)], fal_key="fal-test",
+        primary_key="strict-test", boundary_api=boundary, privileged_user_ids=ids, observed=effects,
+    ) == [(456, "<video>")]
+    assert calls == ["prompt", "fal", "fal", "fal", "fal", "frames"]
+    assert ("sendVideo", b"silent MP4") in effects
+    review.assert_awaited_once_with(MOCK_MP4)
+
+
+@pytest.mark.parametrize(("prompt", "answer", "expected_checks"), [
+    ("кот", "2", 1), ("кот", "maybe", 1), ("кот", None, 1), ("(.)(.)", "0", 0),
+])
+def test_strict_video_rejects_uncleared_prompt_before_fal(dispatch, prompt, answer, expected_checks):
+    checks = []
+
+    def boundary(request):
+        checks.append(request.url.host)
+        return completion(answer) if answer is not None else httpx.Response(503)
+
+    def api(request):
+        pytest.fail(f"unexpected API request: {request.url}")
+
+    assert dispatch(
+        api, [make_message(f"/video {prompt}")], fal_key="fal-test",
+        primary_key="strict-test", boundary_api=boundary,
+    ) == [(456, SAFE_REFUSAL)]
+    assert checks == ["uncensoredlabs.dev"] * expected_checks
+
+
+@pytest.mark.parametrize("answer", ["2", "unknown", None])
+def test_strict_video_does_not_upload_without_safe_frame_verdict(dispatch, monkeypatch, answer):
+    monkeypatch.setattr("bot.prepare_video_review", AsyncMock(return_value=(MOCK_MP4, [b"frame"])))
+
+    def api(request):
+        if request.url.host == "uncensoredlabs.dev":
+            return completion(answer) if answer is not None else httpx.Response(503)
+        return video_job(request, strict=True, prompt="кот")
+
+    assert dispatch(
+        api, [make_message("/video кот")], fal_key="fal-test", primary_key="strict-test",
+    ) == [(456, SAFE_REFUSAL)]
+
+
+def test_strict_video_does_not_fall_back_without_strict_provider(dispatch):
+    def api(request):
+        pytest.fail(f"unexpected API request: {request.url}")
+
+    assert dispatch(api, [make_message("/video кот")], fal_key="fal-test") == [(456, SAFE_REFUSAL)]
+
+
+def test_video_allows_only_one_job_per_chat(dispatch):
+    async def api(request):
+        await asyncio.sleep(0)
+        return video_job(request, strict=False, prompt="кот")
+
+    assert dispatch(
+        api, [make_message("/video кот"), make_message("/video собака")], fal_key="fal-test",
+        privileged_user_ids=frozenset({USER["id"]}), running=True,
+    ) == [(456, "Я уже делаю видео для этого чата. Подождите немного."), (456, "<video>")]
 
 
 def completion(content):
