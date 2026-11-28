@@ -7,6 +7,7 @@ import re
 import sqlite3
 import time
 from collections import deque
+from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
@@ -27,7 +28,9 @@ from telegram_common import split_text
 
 LOG = logging.getLogger(__name__)
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
+UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
+DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
 NORI_COMMAND = re.compile(r"^/nori(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -61,6 +64,8 @@ BOUNDARY_TIMEOUT = 5
 BOUNDARY_REFUSAL = "Не, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
+UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
+UNCENSOREDLABS_TIMEOUT = 10
 UNLEASHED_RETRY_DELAYS = (0.5, 1.0)
 UNLEASHED_RETRY_BUDGET = 4
 UNLEASHED_QUOTA_WINDOWS = ("five_hour", "weekly", "monthly")
@@ -91,7 +96,7 @@ REPLY_CODE = re.compile(
 )
 REPLY_MARKER = re.compile(
     r"(?<![\w\[\\])\[+[ \t]*(?:(next)[ \t]*|(reaction|sticker)[ \t]*(?:[:=][ \t]*([^\]\r\n]*))?)"
-    r"(\]+(?!\w)|(?=\r?$))", re.IGNORECASE | re.MULTILINE,
+    r"(\]+|(?=\r?$))", re.IGNORECASE | re.MULTILINE,
 )
 CHATTER = {
     "", "привет", "приветик", "здравствуй", "здорово", "доброе утро", "добрый день",
@@ -213,6 +218,8 @@ class Config:
     groq_key: str = ""
     vision_model: str = VISION_MODEL
     sticker_set: str = DEFAULT_STICKER_SET
+    uncensoredlabs_key: str = ""
+    uncensoredlabs_model: str = DEFAULT_UNCENSOREDLABS_MODEL
 
     @classmethod
     def from_env(cls):
@@ -234,7 +241,12 @@ class Config:
         groq_key = os.environ.get("GROQ_API_KEY", "").strip()
         vision_model = os.environ.get("CHAT_BOT_VISION_MODEL", "").strip() or VISION_MODEL
         sticker_set = os.environ.get("CHAT_BOT_STICKER_SET", DEFAULT_STICKER_SET).strip()
-        return cls(token, api_key, model, search_enabled, keenable_key, name, db_path, groq_key, vision_model, sticker_set)
+        uncensoredlabs_key = os.environ.get("UNCENSOREDLABS_API_KEY", "").strip()
+        uncensoredlabs_model = os.environ.get("UNCENSOREDLABS_MODEL", "").strip() or DEFAULT_UNCENSOREDLABS_MODEL
+        return cls(
+            token, api_key, model, search_enabled, keenable_key, name, db_path, groq_key, vision_model, sticker_set,
+            uncensoredlabs_key=uncensoredlabs_key, uncensoredlabs_model=uncensoredlabs_model,
+        )
 
 
 @dataclass
@@ -429,6 +441,18 @@ async def sleep_before_unleashed_retry(seconds: float):
     await asyncio.sleep(seconds)
 
 
+def parse_boundary_verdict(verdict: str, *, output_check: bool) -> tuple[bool, bool | None]:
+    if verdict in {"0", "1", "2"}:
+        if verdict == "1" and output_check:
+            raise ValueError("Нет результата проверки ответа.")
+        return verdict == "2", verdict == "1"
+    boundary, *tail = re.split(r"\s*[,|]\s*|\s+", verdict, maxsplit=1)
+    if boundary not in {"ДА", "НЕТ"}:
+        raise ValueError("Некорректный результат проверки границ.")
+    complexity = tail[0].rstrip(".!?") if tail else ""
+    return boundary == "ДА", {"ПРОСТО": False, "СЛОЖНО": True}.get(complexity)
+
+
 class ChatBot:
     def __init__(self, config: Config, http: httpx.AsyncClient, groq: AsyncGroq | None = None):
         self.config = config
@@ -446,8 +470,11 @@ class ChatBot:
         now = time.monotonic()
         if (
             memory.messages_since_reply < CHIME_MIN_MESSAGES
-            or now < max(memory.next_chime_at, self.next_chime_at, self.quota_cooldown_until)
-            or UNLEASHED_SLOTS.locked()
+            or now < max(memory.next_chime_at, self.next_chime_at)
+            or not (
+                (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
+                or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
+            )
             or text.startswith("/")
             or len(text) < 40
             or not CHIME_TOPICS.search(text)
@@ -541,9 +568,40 @@ class ChatBot:
 
     async def request_completion(
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
-        request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True, **options,
+        request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
+        validate_primary: Callable[[str], object] | None = None, **options,
     ) -> str:
-        if skip_if_busy and UNLEASHED_SLOTS.locked():
+        if self.config.uncensoredlabs_key and not (skip_if_busy and UNCENSOREDLABS_SLOTS.locked()):
+            primary_options = {"reasoning_effort": "none", **options}
+            timeout = UNCENSOREDLABS_TIMEOUT if request_timeout is None else min(UNCENSOREDLABS_TIMEOUT, request_timeout)
+            try:
+                async with UNCENSOREDLABS_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{UNCENSOREDLABS_BASE_URL}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.uncensoredlabs_key}"},
+                        json={"model": self.config.uncensoredlabs_model, "messages": messages, **primary_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+            except httpx.HTTPStatusError as exc:
+                LOG.warning("UncensoredLabs: HTTP %s, переключение на UnleashedAPI", exc.response.status_code)
+            except (TimeoutError, httpx.RequestError, ValueError) as exc:
+                LOG.warning("UncensoredLabs: %s, переключение на UnleashedAPI", type(exc).__name__)
+            else:
+                try:
+                    if validate_primary is not None:
+                        validate_primary(answer)
+                except ValueError:
+                    retry_429 = False
+                    LOG.warning("UncensoredLabs: ValueError, переключение на UnleashedAPI")
+                else:
+                    LOG.info("Ответ модели: UncensoredLabs")
+                    return answer
+
+        if skip_if_busy and (
+            UNLEASHED_SLOTS.locked() or (
+                self.config.uncensoredlabs_key and time.monotonic() < self.quota_cooldown_until
+            )
+        ):
             raise UnleashedBusy
         remaining = UNLEASHED_RETRY_BUDGET
         for backoff in (*UNLEASHED_RETRY_DELAYS, None):
@@ -567,6 +625,12 @@ class ChatBot:
             remaining -= delay
             LOG.info("UnleashedAPI: HTTP 429, повтор через %.1f с", delay)
             await sleep_before_unleashed_retry(delay)
+        answer = self.completion_text(response, mark_truncated)
+        LOG.info("Ответ модели: UnleashedAPI")
+        return answer
+
+    @staticmethod
+    def completion_text(response: httpx.Response, mark_truncated: bool) -> str:
         response.raise_for_status()
         try:
             choice = response.json()["choices"][0]
@@ -598,25 +662,23 @@ class ChatBot:
             latest = {"role": "user", "content": json.dumps(
                 {"request": latest["content"], "answer": answer}, ensure_ascii=False,
             )}
+
+        def parse(verdict: str) -> tuple[bool, bool | None]:
+            return parse_boundary_verdict(verdict, output_check=answer is not None)
+
         try:
             verdict = await self.request_completion(
                 [{"role": "system", "content": prompt}, latest],
                 request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none", max_tokens=8,
+                validate_primary=parse,
             )
-            if verdict in {"0", "1", "2"}:
-                if verdict == "1" and answer is not None:
-                    raise ValueError("Нет результата проверки ответа.")
-                return verdict == "2", verdict == "1"
-            boundary, *tail = re.split(r"\s*[,|]\s*|\s+", verdict, maxsplit=1)
-            if boundary not in {"ДА", "НЕТ"}:
-                raise ValueError("Некорректный результат проверки границ.")
+            blocked, complex_request = parse(verdict)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             LOG.warning("Проверка границ недоступна: %s", type(exc).__name__)
             return None
-        complexity = tail[0].rstrip(".!?") if tail else ""
-        if complexity not in {"ПРОСТО", "СЛОЖНО"}:
+        if complex_request is None:
             LOG.warning("Проверка сложности вернула некорректный результат.")
-        return boundary == "ДА", complexity == "СЛОЖНО"
+        return blocked, complex_request is True
 
     async def complete(
         self, memory: ChatMemory, latest: dict[str, str], sources: list[dict[str, str]], *, reasoning: bool = False,

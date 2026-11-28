@@ -101,7 +101,7 @@ def dispatch(monkeypatch, tmp_path):
     def run(
         model_api, messages, model=DEFAULT_MODEL, *, search_enabled=False, keenable_key="", name=DEFAULT_BOT_NAME,
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
-        observed=None, reject=False, sticker_set="Cats",
+        observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -111,15 +111,17 @@ def dispatch(monkeypatch, tmp_path):
         sent.clear()
 
         async def process():
+            provider = {"uncensoredlabs_model": primary_model} if primary_model else {}
             config = Config(
                 "123:fake", "ulk-fake", model, search_enabled, keenable_key, name,
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
+                uncensoredlabs_key=primary_key, **provider,
             )
             model_transport = httpx.MockTransport(model_api)
             boundary_transport = httpx.MockTransport(boundary_api or (lambda request: completion("НЕТ ПРОСТО")))
 
             async def route(request):
-                if request.url.host == "api.unleashedapi.com":
+                if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev"}:
                     first = json.loads(request.content)["messages"][0]["content"]
                     if first in {BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT}:
                         return await boundary_transport.handle_async_request(request)
@@ -142,8 +144,93 @@ def completion(content):
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
 
+@pytest.mark.parametrize("failure", [None, 429, 402, 503, 401, "timeout", "network", "empty"])
+def test_completion_uses_optional_primary_then_falls_back(dispatch, failure):
+    calls = []
+
+    def api(request):
+        body = json.loads(request.content)
+        calls.append((request.url.host, body["model"]))
+        if request.url.host == "uncensoredlabs.dev":
+            assert request.url.path == "/v1/chat/completions"
+            assert request.headers["Authorization"] == "Bearer ul-fake"
+            assert body["reasoning_effort"] == "none"
+            if isinstance(failure, int):
+                return httpx.Response(failure)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("timeout", request=request)
+            if failure == "network":
+                raise httpx.ConnectError("network", request=request)
+            if failure == "empty":
+                return completion(None)
+            return completion("Основной ответ.")
+        assert request.headers["Authorization"] == "Bearer ulk-fake"
+        assert body["reasoning_effort"] == "none"
+        return completion("Запасной ответ.")
+
+    assert dispatch(api, [make_message("привет")], primary_key="ul-fake") == [
+        (456, "Основной ответ." if failure is None else "Запасной ответ."),
+    ]
+    assert calls == [("uncensoredlabs.dev", "deepseek-v4.1-flash-abliterated-fast")] + (
+        [] if failure is None else [("api.unleashedapi.com", DEFAULT_MODEL)]
+    )
+
+
+def test_completion_without_primary_key_uses_only_existing_provider(dispatch):
+    def api(request):
+        assert request.url.host == "api.unleashedapi.com"
+        assert json.loads(request.content)["model"] == "configured-unleashed-model"
+        return completion("Запасной ответ.")
+
+    assert dispatch(api, [make_message("привет")], model="configured-unleashed-model") == [(456, "Запасной ответ.")]
+
+
+def test_primary_routes_both_guards_and_memory_summary(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    stages = []
+
+    def api(request):
+        body = json.loads(request.content)
+        assert request.url.host == "uncensoredlabs.dev"
+        assert body["model"] == "configured-primary-model"
+        prompt = body["messages"][0]["content"]
+        assert body["reasoning_effort"] == "none"
+        if prompt in {BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT}:
+            stages.append("input" if prompt == BOUNDARY_PROMPT else "output")
+            return completion("0")
+        if prompt == SUMMARY_PROMPT:
+            stages.append("summary")
+            return completion("Краткое содержание.")
+        stages.append("reply")
+        return completion("Улица Тестовая, 42.")
+
+    replies = dispatch(api, [make_message("чем опасен фишинг?")], primary_key="ul-fake",
+                       primary_model="configured-primary-model", boundary_api=api)
+    assert replies == [(456, "Улица Тестовая, 42.")]
+    assert stages == ["input", "reply", "output", "summary"]
+
+
+def test_chime_in_can_use_primary_when_unleashed_has_no_slots(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    monkeypatch.setattr("bot.UNLEASHED_SLOTS", asyncio.Semaphore(0))
+    messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
+    messages.append(make_message(CHIME_TEXT, -1, "group"))
+    stages = []
+
+    def api(request):
+        assert request.url.host == "uncensoredlabs.dev"
+        check = json.loads(request.content)["messages"][0]["content"] == BOUNDARY_PROMPT
+        stages.append("input" if check else "reply")
+        return completion("0" if check else "Хорошее кино!")
+
+    assert dispatch(api, messages, primary_key="ul-fake", boundary_api=api) == [(-1, "Хорошее кино!")]
+    assert stages == ["input", "reply"]
+
+
 def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     monkeypatch.delenv("CHAT_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("UNCENSOREDLABS_API_KEY", raising=False)
+    monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
     monkeypatch.delenv("UNLEASHED_MODEL", raising=False)
     monkeypatch.delenv("KEENABLE_SEARCH_ENABLED", raising=False)
     monkeypatch.delenv("KEENABLE_API_KEY", raising=False)
@@ -161,6 +248,10 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
         Config.from_env()
     monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
     assert Config.from_env() == Config("123:chat", "ulk-fake", DEFAULT_MODEL)
+    monkeypatch.setenv("UNCENSOREDLABS_API_KEY", " ul-fake ")
+    monkeypatch.setenv("UNCENSOREDLABS_MODEL", " configured-primary-model ")
+    assert Config.from_env().uncensoredlabs_key == "ul-fake"
+    assert Config.from_env().uncensoredlabs_model == "configured-primary-model"
     monkeypatch.setenv("UNLEASHED_MODEL", "other-model")
     assert Config.from_env().model == "other-model"
     monkeypatch.setenv("CHAT_BOT_NAME", " Луна ")
@@ -440,6 +531,7 @@ def test_caps_oversized_model_reply_at_three_short_bubbles(dispatch):
 
 @pytest.mark.parametrize(("raw", "reply"), [
     ("ага [NEXT]\n так и есть", TelegramReply(("ага", "так и есть"))),
+    ("ага\n\n[next]так и есть", TelegramReply(("ага", "так и есть"))),
     ("один\n\nдва\n\nтри\n\nчетыре", TelegramReply(("один", "два", "три…"))),
     ("[[ ReAcTiOn: ❤ ]]", TelegramReply(("❤️",), reaction="❤️")),
     ("`[reaction:👍]` и items[next] [next] готово", TelegramReply(("[reaction:👍] и items[next]", "готово"))),
@@ -805,6 +897,37 @@ def test_output_signals_trigger_review_with_question_before_sending(dispatch, an
 
     assert dispatch(lambda request: completion(answer), [make_message("привет")],
                     boundary_api=boundary_api) == [(456, answer)]
+
+
+@pytest.mark.parametrize(("prompt", "invalid", "fallback", "expected"), [
+    (BOUNDARY_PROMPT, "НЕ ЗНАЮ", "2", BOUNDARY_REFUSAL),
+    (ANSWER_BOUNDARY_PROMPT, "1", "0", "Улица Тестовая, 42."),
+    (ANSWER_BOUNDARY_PROMPT, "1", "2", BOUNDARY_REFUSAL),
+    (ANSWER_BOUNDARY_PROMPT, "1", "НЕ ЗНАЮ", BOUNDARY_OVERLOAD),
+    (ANSWER_BOUNDARY_PROMPT, "1", 429, BOUNDARY_OVERLOAD),
+], ids=["input-blocked", "output-allowed", "output-blocked", "both-malformed", "fallback-rate-limited"])
+def test_invalid_primary_boundary_verdict_falls_back(dispatch, caplog, prompt, invalid, fallback, expected):
+    requests = []
+
+    def boundary_api(request):
+        assert json.loads(request.content)["messages"][0]["content"] == prompt
+        requests.append((request.url.host, request.content))
+        if request.url.host == "uncensoredlabs.dev":
+            return completion(invalid)
+        if isinstance(fallback, int):
+            return httpx.Response(fallback)
+        return completion(fallback)
+
+    def model_api(request):
+        assert prompt == ANSWER_BOUNDARY_PROMPT
+        return completion("Улица Тестовая, 42.")
+
+    query = "что такое фишинг?" if prompt == BOUNDARY_PROMPT else "привет"
+    assert dispatch(model_api, [make_message(query)], primary_key="ul-fake",
+                    boundary_api=boundary_api) == [(456, expected)]
+    assert [host for host, _ in requests] == ["uncensoredlabs.dev", "api.unleashedapi.com"]
+    assert json.loads(requests[0][1])["messages"] == json.loads(requests[1][1])["messages"]
+    assert "UncensoredLabs: ValueError, переключение на UnleashedAPI" in caplog.text
 
 
 @pytest.mark.parametrize(("verdict", "expected"), [
