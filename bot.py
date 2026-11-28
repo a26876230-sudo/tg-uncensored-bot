@@ -284,6 +284,12 @@ class ChatMemory:
 
 
 @dataclass(frozen=True)
+class AddressedQuery:
+    text: str
+    speak: bool = False
+
+
+@dataclass(frozen=True)
 class TelegramReply:
     bubbles: tuple[str, ...]
     reaction: str | None = None
@@ -808,17 +814,20 @@ class ChatBot:
             self.store.save(chat_id, updated)
             memory.summary = updated.summary
 
-    def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> str | None:
+    def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> AddressedQuery | None:
         query = text.strip()
-        command = NORI_COMMAND.fullmatch(query) or VOICE_COMMAND.fullmatch(query)
-        command_query = command[2] if command and (not command[1] or command[1].casefold() == username.casefold()) else None
+        voice_command = VOICE_COMMAND.fullmatch(query)
+        command = voice_command or NORI_COMMAND.fullmatch(query)
+        command_query = None
+        if command and (not command[1] or command[1].casefold() == username.casefold()):
+            command_query = AddressedQuery(command[2], speak=voice_command is not None)
         if message.chat.type == ChatType.PRIVATE:
-            return query if command_query is None else command_query
+            return command_query or AddressedQuery(query)
 
         replied = message.reply_to_message
         replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
         if message.forward_origin:
-            return query if replied_to_bot else None
+            return AddressedQuery(query) if replied_to_bot else None
         entities = message.entities if message.text else message.caption_entities
         literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
 
@@ -830,7 +839,7 @@ class ChatBot:
         if command and visible_start:
             return command_query
         if replied_to_bot:
-            return query
+            return AddressedQuery(query)
         if visible_start and any(e.type == MessageEntityType.BOT_COMMAND and e.offset == start for e in entities):
             return None
 
@@ -840,16 +849,16 @@ class ChatBot:
             if overlaps_entities(entity.offset, entity.offset + entity.length, literals):
                 continue
             if entity.type == MessageEntityType.MENTION and value.casefold() == f"@{username.casefold()}":
-                return query
+                return AddressedQuery(query)
             if entity.type == MessageEntityType.TEXT_MENTION and entity.user and entity.user.id == bot_id:
-                return query
+                return AddressedQuery(query)
 
         ignored_names = literals + tuple(mentions)
         for pattern in self.name_address_patterns:
             for address in pattern.finditer(text):
                 start, end = (len(text[:offset].encode("utf-16-le")) // 2 for offset in address.span(1))
                 if not overlaps_entities(start, end, ignored_names):
-                    return query
+                    return AddressedQuery(query)
         return None
 
     def person_fact_text(self, message: Message, text: str, username: str) -> str:
@@ -887,7 +896,8 @@ class ChatBot:
         if not group and message.chat.type != ChatType.PRIVATE:
             return
         text = message.text or message.caption or ""
-        query = self.addressed_query(message, text, context.bot.id, context.bot.username)
+        address = self.addressed_query(message, text, context.bot.id, context.bot.username)
+        query = address.text if address is not None else None
         if self.config.maintenance_text:
             if query is not None:
                 await message.reply_text(self.config.maintenance_text)
@@ -900,10 +910,7 @@ class ChatBot:
         if media is None and replied and (replied.voice or replied.photo):
             if not replied.from_user or replied.from_user.id != context.bot.id:
                 media = replied
-        voice_command = VOICE_COMMAND.fullmatch(text.strip())
-        speak = bool(message.voice or (
-            voice_command and (not voice_command[1] or voice_command[1].casefold() == context.bot.username.casefold())
-        ))
+        speak = bool(message.voice or (address and address.speak))
         chat_id = message.chat.id
         memory = self.memories.setdefault(chat_id, ChatMemory())
         user = message.from_user if not message.sender_chat else None

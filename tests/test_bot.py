@@ -657,10 +657,15 @@ def test_group_accepts_vocative_and_mention_outside_a_quote(dispatch):
     assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")] * len(messages)
 
 
-def test_group_accepts_tag_after_a_slash_command_quoted_as_code(dispatch):
+@pytest.mark.parametrize("command", ["/start", "/voice"])
+def test_group_accepts_tag_after_a_slash_command_quoted_as_code(dispatch, monkeypatch, command):
+    async def synthesize(*args):
+        pytest.fail("A code-formatted command must not request voice synthesis")
+
+    monkeypatch.setattr("nori_media.VoiceSynthesizer.synthesize", synthesize)
     messages = [
         make_message(
-            "/start @CHAT_BOT зачем нужна эта команда?", -1, "group",
+            f"{command} @CHAT_BOT зачем нужна эта команда?", -1, "group",
             entities=[{"type": "code", "offset": 0, "length": 6}, {"type": "mention", "offset": 7, "length": 9}],
         ),
         make_message(
