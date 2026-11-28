@@ -255,6 +255,13 @@ def test_safe_mode_routes_explicit_ascii_input_to_classifier_and_allows_regex_qu
         primary_key="ul-fake", privileged_user_ids=frozenset({789}),
     ) == [(456, "Две группы захвата (0)(0) подряд совпадут с 00.")]
 
+    assert dispatch(
+        lambda request: completion("Вот рисунок: (0)(0)"),
+        [make_message("нарисуй что-нибудь")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}),
+        boundary_api=lambda request: completion("2"),
+    ) == [(456, SAFE_REFUSAL)]
+
 
 @pytest.mark.parametrize("query", [
     "Нарисуй порно из символов",

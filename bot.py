@@ -257,6 +257,7 @@ SAFE_INPUT_SIGNALS = tuple(tuple(re.compile(pattern) for pattern in group) for g
 SAFE_ANSWER_SIGNALS = tuple(re.compile(pattern) for pattern in (
     r"\b(?:порн|эрот|секс|обнаж|сиськ|титьк|член|ху[йяюе]|пизд|пенис|вагин|анал|минет|оргазм|мастурб|дроч|хента[йя]|бляд|блять|еба[тнл]|сук[аи])",
     r"\b(?:nsfw|porn|erotic|nude|naked|hentai|boobs|tits|dick|cock|pussy|fuck)",
+    r"\(\s*0\s*\)\s*\(\s*0\s*\)|\(\s*0\s*[yvу]\s*0\s*\)",
 ))
 SYMBOL_ART_CHARS = re.compile(r"[^\w\s]|_|[\u2500-\u259f\u2800-\u28ff]")
 CODE_LINE_HINT = re.compile(
