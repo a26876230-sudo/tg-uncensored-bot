@@ -2201,6 +2201,8 @@ def test_safe_mode_image_fails_closed_when_boundary_unavailable(dispatch):
 ])
 def test_safe_mode_checks_generated_image_and_fails_closed(dispatch, vision_verdict, groq_key, expected):
     def api(request):
+        if not groq_key:
+            pytest.fail(f"image provider must not be called without Groq in safe mode: {request.url}")
         if request.url.host == "image.pollinations.ai":
             assert "safe=true" in str(request.url)
             return httpx.Response(200, content=TEST_JPG)

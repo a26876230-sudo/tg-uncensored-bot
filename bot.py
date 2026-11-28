@@ -1119,6 +1119,11 @@ class ChatBot:
         try:
             async with show_typing(message, ChatAction.UPLOAD_PHOTO):
                 if safe_mode:
+                    if self.groq is None:
+                        LOG.warning("Строгая проверка изображений недоступна: не задан GROQ_API_KEY.")
+                        await message.reply_text(BOUNDARY_OVERLOAD)
+                        memory.messages_since_reply = 0
+                        return
                     if (
                         matches_signal_groups(folded, BOUNDARY_SIGNALS)
                         or matches_signal_groups(folded, SAFE_INPUT_SIGNALS)
