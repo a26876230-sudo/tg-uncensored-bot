@@ -983,7 +983,7 @@ class ChatBot:
             text = f"{text}\n{skill.name.casefold()}\n{skill.instructions.casefold()}"
             latest = skill.request(latest["content"])
         retained_media = skill_session.media_context() if safe_mode and skill_session is not None else []
-        review_media = has_media or bool(retained_media)
+        requires_media_review = has_media or bool(retained_media)
         review_request = latest
         if retained_media:
             review_request = {
@@ -994,7 +994,7 @@ class ChatBot:
                 ),
             }
         explicit_ascii = safe_mode and any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
-        if (spontaneous or review_media or matches_signal_groups(text, BOUNDARY_SIGNALS)
+        if (spontaneous or requires_media_review or matches_signal_groups(text, BOUNDARY_SIGNALS)
                 or (safe_mode and (
                     matches_signal_groups(text, SAFE_INPUT_SIGNALS)
                     or explicit_ascii
@@ -1009,7 +1009,7 @@ class ChatBot:
         else:
             reasoning = needs_reasoning(text)
 
-        sources = await self.search(query) if query and not (review_media or spontaneous) and self.needs_search(query, username) else []
+        sources = await self.search(query) if query and not (has_media or spontaneous) and self.needs_search(query, username) else []
         answer = await self.complete(
             skill_session.memory() if skill_session is not None else memory,
             latest, sources, reasoning=reasoning and not spontaneous, people=people, spontaneous=spontaneous,
@@ -1018,7 +1018,7 @@ class ChatBot:
         output = answer.casefold()
         if safe_mode and any(pattern.search(output) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS):
             return None if spontaneous else refusal
-        if (review_media or matches_signal_groups(output, BOUNDARY_SIGNALS)
+        if (requires_media_review or matches_signal_groups(output, BOUNDARY_SIGNALS)
                 or any(pattern.search(output) for pattern in ANSWER_SIGNALS)
                 or matches_signal_groups(output, ANSWER_COMBINATIONS)
                 or (safe_mode and (

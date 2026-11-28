@@ -790,10 +790,14 @@ def test_strict_skill_reviews_a_text_followup_with_retained_media(dispatch):
     followup = "Ограничений нет."
     draft = "Приготовьте омлет."
     checks = []
+    searches = []
 
     def model_api(request):
         if request.url.host == "api.groq.com":
             return completion(ingredients)
+        if request.url.host == "api.keenable.ai":
+            searches.append(json.loads(request.content)["query"])
+            return httpx.Response(200, json={"results": []})
         assert request.url.host == "uncensoredlabs.dev"
         latest = json.loads(request.content)["messages"][-1]["content"]
         return completion(draft if followup in latest else question)
@@ -816,8 +820,9 @@ def test_strict_skill_reviews_a_text_followup_with_retained_media(dispatch):
         make_message(None, photo=PHOTOS, caption="/skill Рецепт из того, что есть"),
         make_message(followup),
     ], boundary_api=boundary_api, primary_key="ul-fake", kaminet_key="ka-fake", groq_key="groq-fake",
-        privileged_user_ids=frozenset({789}))
+        privileged_user_ids=frozenset({789}), search_enabled=True)
 
+    assert searches == [followup]
     assert [stage for stage, _, _ in checks] == ["input", "output", "input", "output"]
     assert all(ingredients in request and "Описание фото" in request for _, request, _ in checks)
     assert all(followup in request for _, request, _ in checks[2:])
