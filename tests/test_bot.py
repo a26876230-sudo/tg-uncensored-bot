@@ -771,6 +771,91 @@ def test_dispatches_only_private_or_addressed_group_messages(dispatch):
     ]
 
 
+@pytest.mark.parametrize("maintenance_text", ["", "Техработы"])
+def test_group_ignores_name_references_and_quoted_addresses(dispatch, maintenance_text):
+    def unexpected(*args):
+        pytest.fail("A group message not addressed to Нори must not trigger a response")
+
+    forward = {"type": "user", "date": 1, "sender_user": {**USER, "id": 789}}
+    passive = [
+        make_message("Мне понравился ответ Нори.", -1, "group"),
+        make_message("Нори сегодня уже отвечала.", -1, "group"),
+        make_message("Там были Алексей, Нори, Саша.", -1, "group"),
+        make_message("/nori@other_bot попроси Нори", -1, "group"),
+        make_message("Нори, привет", -1, "group", forward_origin=forward),
+        make_message("/nori привет", -1, "group", forward_origin=forward),
+        make_message(
+            "/nori привет", -1, "group",
+            entities=[{"type": "code", "offset": 0, "length": 12}],
+        ),
+        make_message(
+            "Нори, привет", -1, "group",
+            entities=[{"type": "text_mention", "offset": 0, "length": 4, "user": USER}],
+        ),
+        make_message(
+            "🙂 @CHAT_BOT привет\nВот пример обращения.", -1, "group",
+            entities=[
+                {"type": "blockquote", "offset": 0, "length": 19},
+                {"type": "mention", "offset": 3, "length": 9},
+            ],
+        ),
+        make_message(
+            None, -1, "group", photo=PHOTOS, caption="Нори, привет",
+            caption_entities=[{"type": "expandable_blockquote", "offset": 0, "length": 12}],
+        ),
+    ]
+    assert dispatch(
+        unexpected, passive, on_typing=unexpected, on_download=unexpected, maintenance_text=maintenance_text,
+    ) == []
+
+
+def test_group_accepts_vocative_and_mention_outside_a_quote(dispatch):
+    text = "🙂 Цитата\n@chat_bot привет"
+    messages = [
+        make_message("  Нори, привет", -1, "group"),
+        make_message("Как дела, Нори?", -1, "group"),
+        make_message(
+            "🙂 Цитата\nНори, как дела?", -1, "group",
+            entities=[{"type": "blockquote", "offset": 0, "length": 9}],
+        ),
+        make_message(
+            text, -1, "group",
+            entities=[
+                {"type": "blockquote", "offset": 0, "length": 9},
+                {"type": "mention", "offset": 10, "length": 9},
+            ],
+        ),
+    ]
+    assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")] * len(messages)
+
+
+@pytest.mark.parametrize("command", ["/start", "/voice"])
+def test_group_accepts_tag_after_a_slash_command_quoted_as_code(dispatch, monkeypatch, command):
+    async def synthesize(*args):
+        pytest.fail("A code-formatted command must not request voice synthesis")
+
+    monkeypatch.setattr("nori_media.VoiceSynthesizer.synthesize", synthesize)
+    messages = [
+        make_message(
+            f"{command} @CHAT_BOT зачем нужна эта команда?", -1, "group",
+            entities=[{"type": "code", "offset": 0, "length": 6}, {"type": "mention", "offset": 7, "length": 9}],
+        ),
+        make_message(
+            "/start@other_bot @CHAT_BOT", -1, "group",
+            entities=[
+                {"type": "bot_command", "offset": 0, "length": 16},
+                {"type": "mention", "offset": 17, "length": 9},
+            ],
+        ),
+    ]
+    assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")]
+
+
+def test_group_accepts_question_ending_in_name_before_followup_context(dispatch):
+    message = make_message("Как думаешь, Нори?\nЭто про наш вчерашний разговор.", -1, "group")
+    assert dispatch(lambda request: completion("ответ"), [message]) == [(-1, "ответ")]
+
+
 def test_caps_oversized_model_reply_at_three_short_bubbles(dispatch):
     prompts = []
     long_reply = "🙂" * 2049

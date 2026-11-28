@@ -45,7 +45,10 @@ PROFILE_FACTS = {
     "занятие": r"(?:я\s+)?(?:работаю|учусь|занимаюсь)(?!\s+ли\b)\s+([^.!?;\n]{1,100})(?=[.!;]|$)",
     "интересы": r"(?:я\s+)?(?:люблю|увлекаюсь|интересуюсь)(?!\s+ли\b)\s+([^.!?;\n]{1,100})(?=[.!;]|$)",
 }
-PROFILE_QUOTE_TYPES = {MessageEntityType.BLOCKQUOTE, MessageEntityType.EXPANDABLE_BLOCKQUOTE}
+QUOTE_TYPES = {MessageEntityType.BLOCKQUOTE, MessageEntityType.EXPANDABLE_BLOCKQUOTE}
+NON_ADDRESS_TYPES = QUOTE_TYPES | {
+    MessageEntityType.CODE, MessageEntityType.PRE, MessageEntityType.TEXT_LINK, MessageEntityType.URL,
+}
 CHIME_MIN_MESSAGES = 20
 CHIME_CHAT_COOLDOWN = 60 * 60
 CHIME_GLOBAL_COOLDOWN = 15 * 60
@@ -358,6 +361,12 @@ class ChatMemory:
 
 
 @dataclass(frozen=True)
+class AddressedQuery:
+    text: str
+    speak: bool = False
+
+
+@dataclass(frozen=True)
 class TelegramReply:
     bubbles: tuple[str, ...]
     reaction: str | None = None
@@ -561,7 +570,12 @@ class ChatBot:
         self.http = http
         self.groq = groq
         self.speech = VoiceSynthesizer(http, config.db_path.parent / "voice")
+        name = re.escape(config.name)
         self.name_pattern = re.compile(rf"(?<!\w){re.escape(config.name.casefold())}(?!\w)")
+        self.name_address_patterns = (
+            re.compile(rf"^[ \t]*({name})(?=[ \t]*[,!?:…–—]|\s*\Z)", re.IGNORECASE | re.MULTILINE),
+            re.compile(rf",[ \t]*({name})(?=[ \t]*[!?]+[ \t]*$)", re.IGNORECASE | re.MULTILINE),
+        )
         self.store = MemoryStore(config.db_path)
         self.memories = self.store.load()
         self.next_chime_at = 0.0
@@ -911,31 +925,58 @@ class ChatBot:
             self.store.save(chat_id, updated)
             memory.summary = updated.summary
 
-    def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> str | None:
-        command = NORI_COMMAND.fullmatch(text) or VOICE_COMMAND.fullmatch(text)
+    def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> AddressedQuery | None:
+        query = text.strip()
+        voice_command = VOICE_COMMAND.fullmatch(query)
+        command = voice_command or NORI_COMMAND.fullmatch(query)
+        command_query = None
         if command and (not command[1] or command[1].casefold() == username.casefold()):
-            return command[2]
+            command_query = AddressedQuery(command[2], speak=voice_command is not None)
         if message.chat.type == ChatType.PRIVATE:
-            return text
-        if self.name_pattern.search(text.casefold()):
-            return text
+            return command_query or AddressedQuery(query)
+
         replied = message.reply_to_message
-        if replied and replied.from_user and replied.from_user.id == bot_id:
-            return text
+        replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
+        if message.forward_origin:
+            return AddressedQuery(query) if replied_to_bot else None
+        entities = message.entities if message.text else message.caption_entities
+        literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
+
+        def overlaps_entities(start, end, spans):
+            return any(start < entity.offset + entity.length and end > entity.offset for entity in spans)
+
+        start = len(text) - len(text.lstrip())
+        visible_start = not overlaps_entities(start, start + 1, literals)
+        if command and visible_start:
+            return command_query
+        if replied_to_bot:
+            return AddressedQuery(query)
+        if visible_start and any(e.type == MessageEntityType.BOT_COMMAND and e.offset == start for e in entities):
+            return None
+
         types = (MessageEntityType.MENTION, MessageEntityType.TEXT_MENTION)
-        entities = message.parse_entities(types) | message.parse_caption_entities(types)
-        for entity, value in entities.items():
+        mentions = message.parse_entities(types) if message.text else message.parse_caption_entities(types)
+        for entity, value in mentions.items():
+            if overlaps_entities(entity.offset, entity.offset + entity.length, literals):
+                continue
             if entity.type == MessageEntityType.MENTION and value.casefold() == f"@{username.casefold()}":
-                return text
+                return AddressedQuery(query)
             if entity.type == MessageEntityType.TEXT_MENTION and entity.user and entity.user.id == bot_id:
-                return text
+                return AddressedQuery(query)
+
+        ignored_names = literals + tuple(mentions)
+        for pattern in self.name_address_patterns:
+            for address in pattern.finditer(text):
+                start, end = (len(text[:offset].encode("utf-16-le")) // 2 for offset in address.span(1))
+                if not overlaps_entities(start, end, ignored_names):
+                    return AddressedQuery(query)
         return None
 
     def person_fact_text(self, message: Message, text: str, username: str) -> str:
         entities = message.entities if message.text else message.caption_entities
         quotes = sorted(
             (entity.offset * 2, (entity.offset + entity.length) * 2)
-            for entity in entities if entity.type in PROFILE_QUOTE_TYPES
+            for entity in entities if entity.type in QUOTE_TYPES
         )
         if quotes:
             encoded = text.encode("utf-16-le")
@@ -966,7 +1007,8 @@ class ChatBot:
         if not group and message.chat.type != ChatType.PRIVATE:
             return
         text = message.text or message.caption or ""
-        query = self.addressed_query(message, text.strip(), context.bot.id, context.bot.username)
+        address = self.addressed_query(message, text, context.bot.id, context.bot.username)
+        query = address.text if address is not None else None
         if self.config.maintenance_text:
             if query is not None:
                 await message.reply_text(self.config.maintenance_text)
@@ -979,10 +1021,7 @@ class ChatBot:
         if media is None and replied and (replied.voice or replied.photo):
             if not replied.from_user or replied.from_user.id != context.bot.id:
                 media = replied
-        voice_command = VOICE_COMMAND.fullmatch(text.strip())
-        speak = bool(message.voice or (
-            voice_command and (not voice_command[1] or voice_command[1].casefold() == context.bot.username.casefold())
-        ))
+        speak = bool(message.voice or (address and address.speak))
         chat_id = message.chat.id
         memory = self.memories.setdefault(chat_id, ChatMemory())
         user = message.from_user if not message.sender_chat else None
