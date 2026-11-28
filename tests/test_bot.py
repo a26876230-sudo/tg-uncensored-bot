@@ -657,6 +657,23 @@ def test_group_accepts_vocative_and_mention_outside_a_quote(dispatch):
     assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")] * len(messages)
 
 
+def test_group_accepts_tag_after_a_slash_command_quoted_as_code(dispatch):
+    messages = [
+        make_message(
+            "/start @CHAT_BOT зачем нужна эта команда?", -1, "group",
+            entities=[{"type": "code", "offset": 0, "length": 6}, {"type": "mention", "offset": 7, "length": 9}],
+        ),
+        make_message(
+            "/start@other_bot @CHAT_BOT", -1, "group",
+            entities=[
+                {"type": "bot_command", "offset": 0, "length": 16},
+                {"type": "mention", "offset": 17, "length": 9},
+            ],
+        ),
+    ]
+    assert dispatch(lambda request: completion("ответ"), messages) == [(-1, "ответ")]
+
+
 def test_caps_oversized_model_reply_at_three_short_bubbles(dispatch):
     prompts = []
     long_reply = "🙂" * 2049

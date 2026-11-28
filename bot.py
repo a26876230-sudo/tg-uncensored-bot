@@ -825,13 +825,13 @@ class ChatBot:
         def overlaps_entities(start, end, spans):
             return any(start < entity.offset + entity.length and end > entity.offset for entity in spans)
 
-        if command:
-            start = len(text) - len(text.lstrip())
-            if not overlaps_entities(start, start + 1, literals):
-                return command_query
+        start = len(text) - len(text.lstrip())
+        visible_start = not overlaps_entities(start, start + 1, literals)
+        if command and visible_start:
+            return command_query
         if replied_to_bot:
             return query
-        if query.startswith("/"):
+        if visible_start and any(e.type == MessageEntityType.BOT_COMMAND and e.offset == start for e in entities):
             return None
 
         types = (MessageEntityType.MENTION, MessageEntityType.TEXT_MENTION)
