@@ -45,7 +45,10 @@ PROFILE_FACTS = {
     "занятие": r"(?:я\s+)?(?:работаю|учусь|занимаюсь)(?!\s+ли\b)\s+([^.!?;\n]{1,100})(?=[.!;]|$)",
     "интересы": r"(?:я\s+)?(?:люблю|увлекаюсь|интересуюсь)(?!\s+ли\b)\s+([^.!?;\n]{1,100})(?=[.!;]|$)",
 }
-PROFILE_QUOTE_TYPES = {MessageEntityType.BLOCKQUOTE, MessageEntityType.EXPANDABLE_BLOCKQUOTE}
+QUOTE_TYPES = {MessageEntityType.BLOCKQUOTE, MessageEntityType.EXPANDABLE_BLOCKQUOTE}
+NON_ADDRESS_TYPES = QUOTE_TYPES | {
+    MessageEntityType.CODE, MessageEntityType.PRE, MessageEntityType.TEXT_LINK, MessageEntityType.URL,
+}
 CHIME_MIN_MESSAGES = 20
 CHIME_CHAT_COOLDOWN = 60 * 60
 CHIME_GLOBAL_COOLDOWN = 15 * 60
@@ -482,7 +485,12 @@ class ChatBot:
         self.http = http
         self.groq = groq
         self.speech = VoiceSynthesizer(http, config.db_path.parent / "voice")
+        name = re.escape(config.name)
         self.name_pattern = re.compile(rf"(?<!\w){re.escape(config.name.casefold())}(?!\w)")
+        self.name_address_patterns = (
+            re.compile(rf"^[ \t]*({name})(?=[ \t]*[,!?:…–—]|\s*\Z)", re.IGNORECASE | re.MULTILINE),
+            re.compile(rf",[ \t]*({name})(?=[ \t]*[!?]+\s*\Z)", re.IGNORECASE),
+        )
         self.store = MemoryStore(config.db_path)
         self.memories = self.store.load()
         self.next_chime_at = 0.0
@@ -801,30 +809,54 @@ class ChatBot:
             memory.summary = updated.summary
 
     def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> str | None:
-        command = NORI_COMMAND.fullmatch(text) or VOICE_COMMAND.fullmatch(text)
-        if command and (not command[1] or command[1].casefold() == username.casefold()):
-            return command[2]
+        query = text.strip()
+        command = NORI_COMMAND.fullmatch(query) or VOICE_COMMAND.fullmatch(query)
+        command_query = command[2] if command and (not command[1] or command[1].casefold() == username.casefold()) else None
         if message.chat.type == ChatType.PRIVATE:
-            return text
-        if self.name_pattern.search(text.casefold()):
-            return text
+            return query if command_query is None else command_query
+
         replied = message.reply_to_message
-        if replied and replied.from_user and replied.from_user.id == bot_id:
-            return text
+        replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
+        if message.forward_origin:
+            return query if replied_to_bot else None
+        entities = message.entities if message.text else message.caption_entities
+        literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
+
+        def overlaps_entities(start, end, spans):
+            return any(start < entity.offset + entity.length and end > entity.offset for entity in spans)
+
+        if command:
+            start = len(text) - len(text.lstrip())
+            if not overlaps_entities(start, start + 1, literals):
+                return command_query
+        if replied_to_bot:
+            return query
+        if query.startswith("/"):
+            return None
+
         types = (MessageEntityType.MENTION, MessageEntityType.TEXT_MENTION)
-        entities = message.parse_entities(types) | message.parse_caption_entities(types)
-        for entity, value in entities.items():
+        mentions = message.parse_entities(types) if message.text else message.parse_caption_entities(types)
+        for entity, value in mentions.items():
+            if overlaps_entities(entity.offset, entity.offset + entity.length, literals):
+                continue
             if entity.type == MessageEntityType.MENTION and value.casefold() == f"@{username.casefold()}":
-                return text
+                return query
             if entity.type == MessageEntityType.TEXT_MENTION and entity.user and entity.user.id == bot_id:
-                return text
+                return query
+
+        ignored_names = literals + tuple(mentions)
+        for pattern in self.name_address_patterns:
+            for address in pattern.finditer(text):
+                start, end = (len(text[:offset].encode("utf-16-le")) // 2 for offset in address.span(1))
+                if not overlaps_entities(start, end, ignored_names):
+                    return query
         return None
 
     def person_fact_text(self, message: Message, text: str, username: str) -> str:
         entities = message.entities if message.text else message.caption_entities
         quotes = sorted(
             (entity.offset * 2, (entity.offset + entity.length) * 2)
-            for entity in entities if entity.type in PROFILE_QUOTE_TYPES
+            for entity in entities if entity.type in QUOTE_TYPES
         )
         if quotes:
             encoded = text.encode("utf-16-le")
@@ -855,7 +887,7 @@ class ChatBot:
         if not group and message.chat.type != ChatType.PRIVATE:
             return
         text = message.text or message.caption or ""
-        query = self.addressed_query(message, text.strip(), context.bot.id, context.bot.username)
+        query = self.addressed_query(message, text, context.bot.id, context.bot.username)
         if self.config.maintenance_text:
             if query is not None:
                 await message.reply_text(self.config.maintenance_text)
