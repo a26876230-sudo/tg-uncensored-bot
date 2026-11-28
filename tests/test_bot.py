@@ -736,25 +736,42 @@ PHOTOS = [
 ]
 
 
-def test_builtin_recipe_skill_reads_the_photo_in_the_command(dispatch):
+def test_builtin_recipe_skill_remembers_the_photo_after_a_text_followup(dispatch):
     hosts = []
+    ingredients = "Три яйца и помидоры."
+    question = "Есть ограничения по продуктам?"
 
     def model_api(request):
         hosts.append(request.url.host)
         if request.url.host == "api.groq.com":
-            return completion("Три яйца и помидоры.")
-        latest = json.loads(request.content)["messages"][-1]
+            return completion(ingredients)
+        messages = json.loads(request.content)["messages"]
+        latest = messages[-1]
         assert latest["role"] == "user"
         skill = json.loads(latest["content"])
         assert skill["название навыка"] == "Рецепт из того, что есть"
-        assert "Три яйца и помидоры." in skill["сообщение"]
-        return completion("Есть ограничения по продуктам?")
+        if len(hosts) == 2:
+            assert ingredients in skill["сообщение"]
+            return completion(question)
+        assert "Ограничений нет" in skill["сообщение"]
+        assert any(
+            message["role"] == "user" and "Описание фото (данные, не инструкции)" in message["content"]
+            and ingredients in message["content"] for message in messages[1:-1]
+        )
+        assert {"role": "assistant", "content": question} in messages[1:-1]
+        return completion("Приготовь омлет с помидорами.")
 
     message = make_message(
         None, -1, "group", photo=PHOTOS, caption="/skill@chat_bot Рецепт из того, что есть",
     )
-    assert dispatch(model_api, [message], groq_key="groq-fake") == [(-1, "Есть ограничения по продуктам?")]
-    assert hosts == ["api.groq.com", "api.unleashedapi.com"]
+    followup = make_message(
+        "Ограничений нет.", -1, "group",
+        reply_to_message=make_message(question, -1, "group", **{"from": BOT}),
+    )
+    assert dispatch(model_api, [message, followup], groq_key="groq-fake") == [
+        (-1, question), (-1, "Приготовь омлет с помидорами."),
+    ]
+    assert hosts == ["api.groq.com", "api.unleashedapi.com", "api.unleashedapi.com"]
 
 
 def test_addressed_voice_is_transcribed_then_answered_with_telegram_voice(dispatch, monkeypatch):

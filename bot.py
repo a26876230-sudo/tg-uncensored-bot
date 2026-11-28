@@ -1312,11 +1312,11 @@ class ChatBot:
             else:
                 sent = await self.send_reply(message, TelegramReply(reply.bubbles) if speak else reply)
             memory.messages_since_reply = 0
-            turn = [remembered, {"role": "assistant", "content": sent}]
+            sent_entry = {"role": "assistant", "content": sent}
             if skill_session is None:
-                saved = turn
+                saved = [remembered, sent_entry]
             elif answer not in {BOUNDARY_REFUSAL, SAFE_REFUSAL}:
-                skill_session.memory.recent.extend(turn)
+                skill_session.memory.recent.extend((latest if media else remembered, sent_entry))
                 if starting_skill and skill_scope is not None:
                     self.active_skills[skill_scope] = skill_session
         finally:
