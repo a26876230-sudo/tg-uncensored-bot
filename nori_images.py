@@ -460,7 +460,10 @@ class ImageGenerator:
                     safe_mode=safe_mode,
                 )
             subject = await describe_portrait_for_restyle(groq, photo, vision_model)
-            combined = f"{full_prompt}. Subject from selfie: {subject}"[:MAX_PROMPT_CHARS]
+            prefix = ". Subject from selfie: "
+            subject_text = subject[: MAX_PROMPT_CHARS // 2]
+            style_budget = max(0, MAX_PROMPT_CHARS - len(prefix) - len(subject_text))
+            combined = f"{full_prompt[:style_budget]}{prefix}{subject_text}"
             generated = await self._pollinations_generate(combined, safe_mode=safe_mode)
             return GeneratedImage(
                 data=generated.data,
