@@ -2175,8 +2175,23 @@ def test_safe_mode_image_blocks_unsafe_prompt_before_generation(dispatch):
 
     assert dispatch(
         api, [make_message("/imagine naked model on beach")],
-        primary_key="ul-fake", privileged_user_ids=frozenset({789}), groq_key="gsk-test",
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}),
+        boundary_api=lambda r: completion("2"), groq_key="gsk-test",
     ) == [(456, SAFE_REFUSAL)]
+
+
+def test_safe_mode_image_allows_benign_substring_prompt_via_classifier(dispatch):
+    def api(request):
+        if request.url.host == "image.pollinations.ai":
+            return httpx.Response(200, content=TEST_JPG)
+        if request.url.host == "api.groq.com":
+            return completion("0")
+        pytest.fail(f"unexpected call: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/imagine a cocktail on a beach")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}), groq_key="gsk-test",
+    ) == [(456, "<photo:nori.jpg:>")]
 
 
 def test_safe_mode_image_fails_closed_when_boundary_unavailable(dispatch):

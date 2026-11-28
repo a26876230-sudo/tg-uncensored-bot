@@ -1124,14 +1124,6 @@ class ChatBot:
                         await message.reply_text(BOUNDARY_OVERLOAD)
                         memory.messages_since_reply = 0
                         return
-                    if (
-                        matches_signal_groups(folded, BOUNDARY_SIGNALS)
-                        or matches_signal_groups(folded, SAFE_INPUT_SIGNALS)
-                        or any(pattern.search(folded) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
-                    ):
-                        await message.reply_text(SAFE_REFUSAL)
-                        memory.messages_since_reply = 0
-                        return
                     verdict = await self.classify_message(check_message, safe_mode=True)
                     if verdict is None:
                         await message.reply_text(BOUNDARY_OVERLOAD)
