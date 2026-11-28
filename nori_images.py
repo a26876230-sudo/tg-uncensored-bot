@@ -32,8 +32,9 @@ RESTYLE_COMMAND = re.compile(
 )
 
 CODE_OR_TEXT_ART_HINT = re.compile(
-    r"\b(?:ascii|аски|символ\w*|текст\w*|точ(?:ек|ки|ками)|скоб(?:ок|ки|ками)|знак(?:ов|и|ами)|"
-    r"эмодзи|псевдографик\w*|svg|html|css|python|питон|matplotlib|canvas|mermaid|код\w*|скрипт\w*)\b",
+    r"\b(?:ascii|аски|текст\w*[\s-]*арт|в\s+виде\s+текст\w*|из\s+(?:символ\w*|точек|скобок|знаков)|"
+    r"символ(?:ами|ов)|точками|скобками|знаками|эмодзи|псевдографик\w*|"
+    r"svg|html|css|python|питон|matplotlib|canvas|mermaid|код\w*|скрипт\w*)\b",
     re.IGNORECASE,
 )
 NATURAL_IMAGINE_RE = re.compile(

@@ -58,6 +58,7 @@ def test_resolve_style_supports_preset_with_extra_details_and_custom_style():
 
 @pytest.mark.parametrize(("query", "has_photo", "expected_kind", "expected_prompt"), [
     ("нарисуй картинку с рыжим котом", False, "generate", "рыжим котом"),
+    ("нарисуй картинку с текстом С Новым годом", False, "generate", "текстом С Новым годом"),
     ("Нори, сгенерируй изображение заката над морем", False, "generate", "заката над морем"),
     ("@chat_bot создай арт киберпанк-города", False, "generate", "киберпанк-города"),
     ("лего", True, "restyle", "лего"),
