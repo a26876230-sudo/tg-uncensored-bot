@@ -52,7 +52,7 @@ def dispatch(monkeypatch, tmp_path):
         if endpoint == "getMe":
             result = BOT
         elif endpoint == "sendChatAction":
-            assert request_data.parameters["action"] == "typing"
+            assert request_data.parameters["action"] in {"typing", "upload_photo"}
             if typing_callback:
                 typing_callback()
             result = True
@@ -75,6 +75,13 @@ def dispatch(monkeypatch, tmp_path):
             assert upload[:2] == ("nori.mp3", b"synthetic mp3")
             sent.append((params["chat_id"], "<voice>"))
             result = make_message("", params["chat_id"], **{"from": BOT})
+        elif endpoint == "sendPhoto":
+            params = request_data.parameters
+            upload = request_data.multipart_data["photo"]
+            caption = params.get("caption")
+            sent.append((params["chat_id"], f"<photo:{upload[0]}:{caption or ''}>"))
+            effects.append((endpoint, params["chat_id"], upload[0], upload[1], caption))
+            result = make_message(caption or "", params["chat_id"], **{"from": BOT})
         elif endpoint == "setMessageReaction":
             params = request_data.parameters
             effects.append((endpoint, params["chat_id"], params["message_id"], params["reaction"]))
@@ -105,7 +112,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None,
+        kaminet_key="", kaminet_models=None, fal_key="",
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -121,7 +128,7 @@ def dispatch(monkeypatch, tmp_path):
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, **(kaminet_models or {}), fal_key=fal_key,
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -2074,3 +2081,134 @@ def test_chime_in_skips_busy_limiter_and_uses_shared_slots_for_both_safety_check
     expected = [(-1, answer)] if verdict == "0" else []
     assert dispatch(reply, messages(), boundary_api=check) == expected
     assert calls == ["input", "draft", "output"]
+
+
+TEST_PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+TEST_JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 32
+PHOTO_SIZES = [{"file_id": "large-photo", "file_unique_id": "lp", "width": 640, "height": 640, "file_size": 100}]
+
+
+def test_imagine_command_generates_photo_via_fal_for_privileged_user(dispatch):
+    seen = []
+
+    def api(request):
+        seen.append(request.url.host)
+        if request.url.host == "fal.run":
+            body = json.loads(request.content)
+            assert body["prompt"] == "neon cyberpunk cat"
+            assert body["enable_safety_checker"] is False
+            return httpx.Response(200, json={"images": [{"url": "https://v3.fal.media/out.png"}]})
+        if request.url.host == "v3.fal.media":
+            return httpx.Response(200, content=TEST_PNG)
+        pytest.fail(f"unexpected call: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/imagine neon cyberpunk cat")],
+        privileged_user_ids=frozenset({456}), fal_key="fal-test",
+    ) == [(456, "<photo:nori.png:>")]
+    assert seen == ["fal.run", "v3.fal.media"]
+
+
+def test_imagine_empty_command_returns_usage_hint(dispatch):
+    result = dispatch(lambda r: pytest.fail("no external call"), [make_message("/imagine")])
+    assert len(result) == 1
+    assert "/imagine" in result[0][1]
+
+
+def test_group_image_generation_requires_addressing_and_ignores_other_bot_commands(dispatch):
+    def api(request):
+        if request.url.host == "image.pollinations.ai":
+            return httpx.Response(200, content=TEST_JPG)
+        return completion("a cat in space")
+
+    messages = [
+        make_message("сгенерируй картинку с котом", -1, "group"),
+        make_message("/imagine@other_bot cat", -1, "group"),
+        make_message("Нори, сгенерируй картинку с котом", -1, "group"),
+    ]
+    assert dispatch(api, messages) == [(-1, "<photo:nori.jpg:>")]
+
+
+def test_restyle_selfie_with_fal_kontext_and_mira_preset(dispatch):
+    fal_payloads = []
+
+    def api(request):
+        if request.url.host == "fal.run":
+            fal_payloads.append(json.loads(request.content))
+            return httpx.Response(200, json={"images": [{"url": "https://v3.fal.media/lego.png"}]})
+        if request.url.host == "v3.fal.media":
+            return httpx.Response(200, content=TEST_PNG)
+        pytest.fail(f"unexpected call: {request.url}")
+
+    msg = make_message(None, caption="/restyle lego", photo=PHOTO_SIZES)
+    assert dispatch(api, [msg], privileged_user_ids=frozenset({456}), fal_key="fal-test") == [
+        (456, "<photo:nori.png:Стиль: LEGO>"),
+    ]
+    assert len(fal_payloads) == 1
+    assert "LEGO minifigure" in fal_payloads[0]["prompt"]
+    assert fal_payloads[0]["safety_tolerance"] == "6"
+    assert fal_payloads[0]["image_url"].startswith("data:image/jpeg;base64,")
+
+
+def test_restyle_selfie_natural_caption_and_pollinations_vision_fallback(dispatch):
+    def api(request):
+        if request.url.host == "api.groq.com":
+            return completion("smiling person in black jacket")
+        if request.url.host == "image.pollinations.ai":
+            assert "GTA" in str(request.url)
+            return httpx.Response(200, content=TEST_JPG)
+        pytest.fail(f"unexpected call: {request.url}")
+
+    msg = make_message(None, caption="переделай в стиле гта", photo=PHOTO_SIZES)
+    assert dispatch(api, [msg], groq_key="gsk-test") == [(456, "<photo:nori.jpg:Стиль: GTA VI>")]
+
+
+def test_restyle_without_photo_returns_styles_help(dispatch):
+    result = dispatch(lambda r: pytest.fail("no external call"), [make_message("/restyle lego")])
+    assert len(result) == 1
+    assert "lego" in result[0][1] and "gta" in result[0][1] and "halloween" in result[0][1]
+
+
+def test_safe_mode_image_blocks_unsafe_prompt_before_generation(dispatch):
+    def api(request):
+        pytest.fail(f"image provider must not be called for unsafe prompt: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/imagine naked model on beach")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}), groq_key="gsk-test",
+    ) == [(456, SAFE_REFUSAL)]
+
+
+def test_safe_mode_image_fails_closed_when_boundary_unavailable(dispatch):
+    def boundary_down(request):
+        return httpx.Response(503)
+
+    def api(request):
+        pytest.fail(f"image provider must not be called when boundary check fails: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/imagine sunset over mountains")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}),
+        boundary_api=boundary_down, groq_key="gsk-test",
+    ) == [(456, BOUNDARY_OVERLOAD)]
+
+
+@pytest.mark.parametrize(("vision_verdict", "groq_key", "expected"), [
+    ("0", "gsk-test", [(456, "<photo:nori.jpg:>")]),
+    ("2", "gsk-test", [(456, SAFE_REFUSAL)]),
+    ("unsure", "gsk-test", [(456, BOUNDARY_OVERLOAD)]),
+    (None, "", [(456, BOUNDARY_OVERLOAD)]),
+])
+def test_safe_mode_checks_generated_image_and_fails_closed(dispatch, vision_verdict, groq_key, expected):
+    def api(request):
+        if request.url.host == "image.pollinations.ai":
+            assert "safe=true" in str(request.url)
+            return httpx.Response(200, content=TEST_JPG)
+        if request.url.host == "api.groq.com":
+            return completion(vision_verdict)
+        pytest.fail(f"unexpected call: {request.url}")
+
+    assert dispatch(
+        api, [make_message("/imagine cute puppy")],
+        primary_key="ul-fake", privileged_user_ids=frozenset({789}), groq_key=groq_key,
+    ) == expected

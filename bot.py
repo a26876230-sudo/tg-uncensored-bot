@@ -17,12 +17,17 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
-from telegram import LinkPreviewOptions, Message, Update
+from telegram import InputFile, LinkPreviewOptions, Message, Update
 from telegram.constants import ChatAction, ChatType, MessageEntityType, StickerType
 from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, Defaults, MessageHandler, filters
 
-from nori_media import MediaError, VISION_MODEL, VoiceSynthesizer, read_media
+from nori_images import (
+    DEFAULT_FAL_EDIT_MODEL, DEFAULT_FAL_IMAGE_MODEL, IMAGINE_COMMAND, RESTYLE_COMMAND,
+    ImageError, ImageGenerator, ImageRequest, ImageSafetyError,
+    check_generated_image_safe, format_styles_help, parse_image_intent, resolve_style,
+)
+from nori_media import MAX_PHOTO_BYTES, MediaError, VISION_MODEL, VoiceSynthesizer, download_telegram, read_media
 from telegram_common import split_text
 
 
@@ -326,6 +331,9 @@ class Config:
     kaminet_chat_model: str = DEFAULT_KAMINET_CHAT_MODEL
     kaminet_boundary_model: str = DEFAULT_KAMINET_BOUNDARY_MODEL
     kaminet_summary_model: str = DEFAULT_KAMINET_SUMMARY_MODEL
+    fal_key: str = field(default="", repr=False)
+    fal_image_model: str = DEFAULT_FAL_IMAGE_MODEL
+    fal_edit_model: str = DEFAULT_FAL_EDIT_MODEL
 
     @classmethod
     def from_env(cls):
@@ -363,6 +371,9 @@ class Config:
             kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_CHAT_MODEL,
             kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_BOUNDARY_MODEL,
             kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_SUMMARY_MODEL,
+            fal_key=os.environ.get("FAL_KEY", "").strip(),
+            fal_image_model=os.environ.get("FAL_IMAGE_MODEL", "").strip() or DEFAULT_FAL_IMAGE_MODEL,
+            fal_edit_model=os.environ.get("FAL_EDIT_MODEL", "").strip() or DEFAULT_FAL_EDIT_MODEL,
         )
 
 
@@ -378,6 +389,7 @@ class ChatMemory:
 class AddressedQuery:
     text: str
     speak: bool = False
+    image_action: str | None = None
 
 
 @dataclass(frozen=True)
@@ -584,6 +596,12 @@ class ChatBot:
         self.http = http
         self.groq = groq
         self.speech = VoiceSynthesizer(http, config.db_path.parent / "voice")
+        self.images = ImageGenerator(
+            http,
+            fal_key=config.fal_key,
+            fal_image_model=config.fal_image_model,
+            fal_edit_model=config.fal_edit_model,
+        )
         name = re.escape(config.name)
         self.name_pattern = re.compile(rf"(?<!\w){re.escape(config.name.casefold())}(?!\w)")
         self.name_address_patterns = (
@@ -986,10 +1004,19 @@ class ChatBot:
     def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> AddressedQuery | None:
         query = text.strip()
         voice_command = VOICE_COMMAND.fullmatch(query)
-        command = voice_command or NORI_COMMAND.fullmatch(query)
+        imagine_command = IMAGINE_COMMAND.fullmatch(query)
+        restyle_command = RESTYLE_COMMAND.fullmatch(query)
+        command = voice_command or imagine_command or restyle_command or NORI_COMMAND.fullmatch(query)
         command_query = None
         if command and (not command[1] or command[1].casefold() == username.casefold()):
-            command_query = AddressedQuery(command[2], speak=voice_command is not None)
+            image_action = (
+                "generate" if imagine_command is not None else
+                "restyle" if restyle_command is not None else
+                None
+            )
+            command_query = AddressedQuery(
+                command[2], speak=voice_command is not None, image_action=image_action,
+            )
         if message.chat.type == ChatType.PRIVATE:
             return command_query or AddressedQuery(query)
 
@@ -1055,6 +1082,116 @@ class ChatBot:
             address = self.name_pattern.match(text.casefold())
         return text[address.end():].lstrip(" \t,:–—") if address else text
 
+    async def translate_image_prompt(self, prompt: str, *, safe_mode: bool) -> str:
+        if not re.search(r"[а-яё]", prompt, re.IGNORECASE):
+            return prompt
+        try:
+            translated = await self.request_completion(
+                [
+                    {
+                        "role": "system",
+                        "content": (
+                            "Translate the user's image prompt into concise, vivid English for an image generator. "
+                            "Output ONLY the English prompt, without quotes or explanations."
+                        ),
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                request_timeout=8, retry_429=False, max_tokens=150,
+                safe_model=safe_mode, allow_fallback=not safe_mode,
+                kaminet_model=self.config.kaminet_summary_model,
+            )
+        except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError):
+            return prompt
+        return translated.strip() or prompt
+
+    async def handle_image_request(
+        self, message: Message, image_request: ImageRequest, photo_source: Message | None, *,
+        quote: str | None, safe_mode: bool, chat_id: int, memory: ChatMemory, remembered: dict[str, str],
+        group: bool,
+    ):
+        saved = [remembered] if group else []
+        refusal = SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL
+        check_text = f"{image_request.prompt}\n{quote}" if quote else image_request.prompt
+        folded = check_text.casefold()
+        action_label = "переделку фото" if image_request.kind == "restyle" else "генерацию картинки"
+        check_message = {"role": "user", "content": f"Запрос на {action_label}: {check_text}"}
+        try:
+            async with show_typing(message, ChatAction.UPLOAD_PHOTO):
+                if safe_mode:
+                    if (
+                        matches_signal_groups(folded, BOUNDARY_SIGNALS)
+                        or matches_signal_groups(folded, SAFE_INPUT_SIGNALS)
+                        or any(pattern.search(folded) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
+                    ):
+                        await message.reply_text(SAFE_REFUSAL)
+                        memory.messages_since_reply = 0
+                        return
+                    verdict = await self.classify_message(check_message, safe_mode=True)
+                    if verdict is None:
+                        await message.reply_text(BOUNDARY_OVERLOAD)
+                        memory.messages_since_reply = 0
+                        return
+                    if verdict[0]:
+                        await message.reply_text(SAFE_REFUSAL)
+                        memory.messages_since_reply = 0
+                        return
+                elif matches_signal_groups(folded, BOUNDARY_SIGNALS):
+                    verdict = await self.classify_message(check_message, safe_mode=False)
+                    if verdict is None:
+                        await message.reply_text(BOUNDARY_OVERLOAD)
+                        memory.messages_since_reply = 0
+                        return
+                    if verdict[0]:
+                        await message.reply_text(BOUNDARY_REFUSAL)
+                        memory.messages_since_reply = 0
+                        return
+
+                if image_request.kind == "restyle":
+                    if photo_source is None or not photo_source.photo:
+                        await message.reply_text(format_styles_help())
+                        memory.messages_since_reply = 0
+                        return
+                    photo_bytes = await download_telegram(photo_source.photo[-1], MAX_PHOTO_BYTES)
+                    _, resolved = resolve_style(image_request.prompt)
+                    prompt_en = await self.translate_image_prompt(resolved, safe_mode=safe_mode)
+                    generated = await self.images.restyle(
+                        photo_bytes, prompt_en, safe_mode=safe_mode,
+                        groq=self.groq, vision_model=self.config.vision_model,
+                    )
+                else:
+                    prompt_en = await self.translate_image_prompt(image_request.prompt, safe_mode=safe_mode)
+                    generated = await self.images.generate(prompt_en, safe_mode=safe_mode)
+
+                if safe_mode:
+                    is_safe = await check_generated_image_safe(self.groq, generated.data, self.config.vision_model)
+                    if is_safe is False:
+                        await message.reply_text(SAFE_REFUSAL)
+                        memory.messages_since_reply = 0
+                        return
+                    if is_safe is None:
+                        await message.reply_text(BOUNDARY_OVERLOAD)
+                        memory.messages_since_reply = 0
+                        return
+        except ImageSafetyError:
+            await message.reply_text(refusal)
+            memory.messages_since_reply = 0
+        except (MediaError, ImageError) as exc:
+            await message.reply_text(str(exc))
+            memory.messages_since_reply = 0
+        else:
+            caption = (
+                f"Стиль: {image_request.preset.label}"
+                if image_request.kind == "restyle" and image_request.preset else None
+            )
+            await message.reply_photo(InputFile(generated.data, filename=generated.filename), caption=caption)
+            memory.messages_since_reply = 0
+            label = "Переделала фото" if image_request.kind == "restyle" else "Нарисовала картинку"
+            saved = [remembered, {"role": "assistant", "content": f"[{label}: {image_request.prompt[:120]}]"}]
+        finally:
+            if saved:
+                await self.remember(chat_id, memory, *saved)
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message:
@@ -1079,6 +1216,7 @@ class ChatBot:
         if media is None and replied and (replied.voice or replied.photo):
             if not replied.from_user or replied.from_user.id != context.bot.id:
                 media = replied
+        photo_source = message if message.photo else (replied if replied and replied.photo else None)
         speak = bool(message.voice or (address and address.speak))
         chat_id = message.chat.id
         memory = self.memories.setdefault(chat_id, ChatMemory())
@@ -1101,6 +1239,33 @@ class ChatBot:
                 await self.remember(chat_id, memory, original)
                 return
             query = text.strip()
+        else:
+            quote = message.quote.text if message.quote else (replied.text or replied.caption if replied else None)
+            image_request = None
+            if address and address.image_action == "generate":
+                if not query.strip():
+                    await message.reply_text("Напиши, что нарисовать, например: /imagine кот в космосе.")
+                    memory.messages_since_reply = 0
+                    return
+                image_request = ImageRequest("generate", query.strip())
+            elif address and address.image_action == "restyle":
+                if photo_source is None or not query.strip():
+                    await message.reply_text(format_styles_help())
+                    memory.messages_since_reply = 0
+                    return
+                preset, _ = resolve_style(query)
+                image_request = ImageRequest("restyle", query.strip(), preset=preset)
+            elif query.strip():
+                image_request = parse_image_intent(
+                    query, has_photo=photo_source is not None,
+                    name_pattern=self.name_pattern, username=context.bot.username,
+                )
+            if image_request is not None:
+                await self.handle_image_request(
+                    message, image_request, photo_source, quote=quote, safe_mode=safe_mode,
+                    chat_id=chat_id, memory=memory, remembered=original, group=group,
+                )
+                return
         if not query and not media:
             if group and text.strip():
                 await self.remember(chat_id, memory, original)
@@ -1174,11 +1339,11 @@ class ChatBot:
 
 
 @asynccontextmanager
-async def show_typing(message: Message):
+async def show_typing(message: Message, action: ChatAction = ChatAction.TYPING):
     async def keep_typing():
         while True:
             try:
-                await message.reply_chat_action(ChatAction.TYPING)
+                await message.reply_chat_action(action)
             except TelegramError:
                 return
             await asyncio.sleep(TYPING_INTERVAL)
