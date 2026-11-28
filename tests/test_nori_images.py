@@ -179,9 +179,15 @@ def test_fal_paid_rate_limit_blocks_non_privileged_and_exempts_privileged():
             await gen.generate("dog 1", safe_mode=True, user_id=202, privileged=False)
             for i in range(3):
                 await gen.generate(f"priv {i}", safe_mode=False, user_id=789, privileged=True)
+            # Anonymous admins in different groups have independent chat-scoped quotas
+            await gen.generate("anon a1", safe_mode=True, user_id=None, chat_id=-1001, privileged=False)
+            await gen.generate("anon a2", safe_mode=True, user_id=None, chat_id=-1001, privileged=False)
+            with pytest.raises(ImageError, match="Лимит"):
+                await gen.generate("anon a3", safe_mode=True, user_id=None, chat_id=-1001, privileged=False)
+            await gen.generate("anon b1", safe_mode=True, user_id=None, chat_id=-1002, privileged=False)
 
     asyncio.run(run())
-    assert calls == 6
+    assert calls == 9
 
 
 def test_pollinations_fallback_generate_and_vision_restyle():

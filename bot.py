@@ -1155,12 +1155,12 @@ class ChatBot:
                     generated = await self.images.restyle(
                         photo_bytes, prompt_en, safe_mode=safe_mode,
                         groq=self.groq, vision_model=self.config.vision_model,
-                        user_id=user_id, privileged=privileged,
+                        user_id=user_id, chat_id=chat_id, privileged=privileged,
                     )
                 else:
                     prompt_en = await self.translate_image_prompt(image_request.prompt, safe_mode=safe_mode)
                     generated = await self.images.generate(
-                        prompt_en, safe_mode=safe_mode, user_id=user_id, privileged=privileged,
+                        prompt_en, safe_mode=safe_mode, user_id=user_id, chat_id=chat_id, privileged=privileged,
                     )
 
                 if safe_mode:

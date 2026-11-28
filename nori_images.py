@@ -343,14 +343,21 @@ class ImageGenerator:
         self.fal_image_model = fal_image_model or DEFAULT_FAL_IMAGE_MODEL
         self.fal_edit_model = fal_edit_model or DEFAULT_FAL_EDIT_MODEL
         self.paid_limit_per_hour = max(1, paid_limit_per_hour)
-        self._paid_usage: dict[int, deque[float]] = {}
+        self._paid_usage: dict[tuple[str, int], deque[float]] = {}
 
-    def _consume_paid_quota(self, user_id: int | None, *, privileged: bool) -> None:
+    def _consume_paid_quota(
+        self, user_id: int | None, *, chat_id: int | None = None, privileged: bool,
+    ) -> None:
         if not self.fal_key or privileged:
             return
         now = time.monotonic()
         cutoff = now - PAID_IMAGE_WINDOW_SECONDS
-        key = user_id if user_id is not None else 0
+        if user_id is not None:
+            key = ("user", user_id)
+        elif chat_id is not None:
+            key = ("chat", chat_id)
+        else:
+            key = ("anon", 0)
         bucket = self._paid_usage.get(key)
         if bucket is None:
             bucket = deque()
@@ -444,14 +451,15 @@ class ImageGenerator:
         return GeneratedImage(data=data, filename=filename, provider="pollinations")
 
     async def generate(
-        self, prompt: str, *, safe_mode: bool, user_id: int | None = None, privileged: bool = False,
+        self, prompt: str, *, safe_mode: bool, user_id: int | None = None,
+        chat_id: int | None = None, privileged: bool = False,
     ) -> GeneratedImage:
         cleaned = prompt.strip()[:MAX_PROMPT_CHARS]
         if not cleaned:
             raise ImageError("Напиши, что нарисовать.")
         async with IMAGE_SLOTS:
             if self.fal_key:
-                self._consume_paid_quota(user_id, privileged=privileged)
+                self._consume_paid_quota(user_id, chat_id=chat_id, privileged=privileged)
                 return await self._fal_request(
                     self.fal_image_model,
                     {
@@ -473,6 +481,7 @@ class ImageGenerator:
         groq: AsyncGroq | None,
         vision_model: str,
         user_id: int | None = None,
+        chat_id: int | None = None,
         privileged: bool = False,
     ) -> GeneratedImage:
         _, resolved_prompt = resolve_style(style_prompt)
@@ -481,7 +490,7 @@ class ImageGenerator:
         full_prompt = resolved_prompt[:MAX_PROMPT_CHARS]
         async with IMAGE_SLOTS:
             if self.fal_key:
-                self._consume_paid_quota(user_id, privileged=privileged)
+                self._consume_paid_quota(user_id, chat_id=chat_id, privileged=privileged)
                 mime = _detect_mime(photo)
                 image_url = f"data:{mime};base64,{base64.b64encode(photo).decode('ascii')}"
                 return await self._fal_request(
