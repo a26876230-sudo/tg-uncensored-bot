@@ -32,10 +32,13 @@ from telegram_common import split_text
 
 
 LOG = logging.getLogger(__name__)
+DEFAULT_APISFREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
+DEFAULT_APISFREELLM_MODEL = "free-ai"
+DEFAULT_APISFREELLM_API_KEY = "free"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
 DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
@@ -83,6 +86,11 @@ BOUNDARY_TIMEOUT = 5
 BOUNDARY_REFUSAL = "Не, с этим не помогу."
 SAFE_REFUSAL = "Извини, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
+APISFREELLM_SLOTS = asyncio.Semaphore(2)
+APISFREELLM_PACING_LOCK = asyncio.Lock()
+APISFREELLM_MIN_INTERVAL = 1.0
+APISFREELLM_TIMEOUT = 10
+_apisfreellm_next_request_at = 0.0
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -340,6 +348,10 @@ class Config:
     kaminet_chat_model: str = DEFAULT_KAMINET_MODEL
     kaminet_boundary_model: str = DEFAULT_KAMINET_MODEL
     kaminet_summary_model: str = DEFAULT_KAMINET_MODEL
+    apisfreellm_enabled: bool = False
+    apisfreellm_key: str = field(default=DEFAULT_APISFREELLM_API_KEY, repr=False)
+    apisfreellm_base_url: str = DEFAULT_APISFREELLM_BASE_URL
+    apisfreellm_model: str = DEFAULT_APISFREELLM_MODEL
 
     @classmethod
     def from_env(cls):
@@ -377,6 +389,12 @@ class Config:
             kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
+            apisfreellm_enabled=os.environ.get("APISFREELLM_ENABLED", "1").strip().lower() not in {
+                "", "0", "false", "no", "off",
+            },
+            apisfreellm_key=os.environ.get("APISFREELLM_API_KEY", "").strip() or DEFAULT_APISFREELLM_API_KEY,
+            apisfreellm_base_url=os.environ.get("APISFREELLM_BASE_URL", "").strip() or DEFAULT_APISFREELLM_BASE_URL,
+            apisfreellm_model=os.environ.get("APISFREELLM_MODEL", "").strip() or DEFAULT_APISFREELLM_MODEL,
         )
 
 
@@ -629,6 +647,14 @@ class UnleashedBusy(Exception):
     pass
 
 
+async def wait_for_apisfreellm_request():
+    global _apisfreellm_next_request_at
+    async with APISFREELLM_PACING_LOCK:
+        while (delay := _apisfreellm_next_request_at - time.monotonic()) > 0:
+            await asyncio.sleep(delay)
+        _apisfreellm_next_request_at = time.monotonic() + APISFREELLM_MIN_INTERVAL
+
+
 def quota_window(response: httpx.Response) -> str | None:
     try:
         window = response.json()["error"]["window"]
@@ -690,7 +716,8 @@ class ChatBot:
             memory.messages_since_reply < CHIME_MIN_MESSAGES
             or now < max(memory.next_chime_at, self.next_chime_at)
             or not (
-                (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
+                (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
+                or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
                 or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
             )
             or text.startswith("/")
@@ -797,8 +824,35 @@ class ChatBot:
         validate: Callable[[str], object] | None = None, safe_model: bool = False,
         allow_fallback: bool = True, kaminet_model: str | None = None, **options,
     ) -> str:
-        primary_skipped = bool(self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked())
-        if self.config.uncensoredlabs_key and not primary_skipped:
+        apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
+        if self.config.apisfreellm_enabled and not apisfreellm_skipped:
+            timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
+            apisfreellm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with APISFREELLM_SLOTS:
+                    await wait_for_apisfreellm_request()
+                    async with asyncio.timeout(timeout):
+                        response = await self.http.post(
+                            f"{self.config.apisfreellm_base_url.rstrip('/')}/chat/completions",
+                            headers={"Authorization": f"Bearer {self.config.apisfreellm_key}"},
+                            json={"model": self.config.apisfreellm_model, "messages": messages, **apisfreellm_options},
+                        )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("apisfreellm: %s", failure)
+                if not allow_fallback and not self.config.uncensoredlabs_key:
+                    raise
+            else:
+                LOG.info("Ответ модели: apisfreellm")
+                return answer
+
+        uncensoredlabs_skipped = bool(
+            self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
+        )
+        if self.config.uncensoredlabs_key and not uncensoredlabs_skipped:
             primary_options = {"reasoning_effort": "none", **options}
             primary_model = self.config.uncensoredlabs_safe_model if safe_model else self.config.uncensoredlabs_model
             base_timeout = UNCENSOREDLABS_TIMEOUT if allow_fallback else UNCENSOREDLABS_SAFE_TIMEOUT
@@ -837,13 +891,14 @@ class ChatBot:
                     LOG.info("Ответ модели: UncensoredLabs")
                     return answer
         elif not allow_fallback:
-            if skip_if_busy and self.config.uncensoredlabs_key and UNCENSOREDLABS_SLOTS.locked():
+            if apisfreellm_skipped or uncensoredlabs_skipped:
                 raise UnleashedBusy
             LOG.warning("Строгий режим недоступен: не задан UNCENSOREDLABS_API_KEY.")
             raise ValueError("Для строгого режима требуется UNCENSOREDLABS_API_KEY.")
 
         unleashed_on_cooldown = (
-            skip_if_busy and self.config.uncensoredlabs_key and time.monotonic() < self.quota_cooldown_until
+            skip_if_busy and (self.config.apisfreellm_enabled or self.config.uncensoredlabs_key)
+            and time.monotonic() < self.quota_cooldown_until
         )
         if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:
             raise UnleashedBusy
@@ -857,7 +912,7 @@ class ChatBot:
             if self.config.kaminet_key and validate is not None:
                 validate(answer)
         except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
-            if not self.config.kaminet_key or primary_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
+            if not self.config.kaminet_key or uncensoredlabs_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
                 raise
             failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             LOG.warning("UnleashedAPI: %s, переключение на kaminet", failure)
@@ -1367,7 +1422,7 @@ class ChatBot:
             return
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            LOG.warning("UnleashedAPI: HTTP %s", status)
+            LOG.warning("Текстовая модель: HTTP %s", status)
             if spontaneous:
                 return
             memory.messages_since_reply = 0
@@ -1376,7 +1431,7 @@ class ChatBot:
             else:
                 await message.reply_text("Не удалось получить ответ от модели. Попробуйте позже.")
         except (TimeoutError, httpx.RequestError, ValueError) as exc:
-            LOG.warning("Ошибка UnleashedAPI: %s", type(exc).__name__)
+            LOG.warning("Ошибка текстовой модели: %s", type(exc).__name__)
             if spontaneous:
                 return
             memory.messages_since_reply = 0

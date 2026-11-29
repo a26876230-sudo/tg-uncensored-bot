@@ -35,6 +35,7 @@ def make_message(text, chat_id=456, chat_type="private", **fields):
 @pytest.fixture
 def dispatch(monkeypatch, tmp_path):
     monkeypatch.setattr("bot.random.random", lambda: 1.0)
+    monkeypatch.setattr("bot.wait_for_apisfreellm_request", AsyncMock())
     sent = []
     typing_callback = None
     download_callback = None
@@ -105,7 +106,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None,
+        kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -116,12 +117,14 @@ def dispatch(monkeypatch, tmp_path):
 
         async def process():
             provider = {"uncensoredlabs_model": primary_model} if primary_model else {}
+            if apisfreellm_base_url is not None:
+                provider["apisfreellm_base_url"] = apisfreellm_base_url
             config = Config(
                 "123:fake", "ulk-fake", model, search_enabled, keenable_key, name,
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -131,7 +134,10 @@ def dispatch(monkeypatch, tmp_path):
             boundary_transport = httpx.MockTransport(boundary_api or default_boundary)
 
             async def route(request):
-                if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz"}:
+                if request.url.host in {
+                    httpx.URL(config.apisfreellm_base_url).host,
+                    "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz",
+                }:
                     first = json.loads(request.content)["messages"][0]["content"]
                     if first in {
                         BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT,
@@ -613,6 +619,187 @@ def test_completion_without_primary_key_uses_only_existing_provider(dispatch):
     assert dispatch(api, [make_message("привет")], model="configured-unleashed-model") == [(456, "Запасной ответ.")]
 
 
+@pytest.mark.parametrize("base_url", [None, "https://apisfreellm.example/v1/"])
+def test_apisfreellm_is_tried_first_without_a_key(dispatch, base_url):
+    calls = []
+
+    def api(request):
+        calls.append(str(request.url))
+        assert request.headers["Authorization"] == "Bearer free"
+        body = json.loads(request.content)
+        assert body["model"] == "free-ai"
+        assert body["messages"][-1] == {"role": "user", "content": "привет"}
+        assert "reasoning_effort" not in body
+        return completion("Ответ apisfreellm.")
+
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=True, apisfreellm_base_url=base_url,
+        primary_key="ul-fake", kaminet_key="ka-fake",
+    ) == [(456, "Ответ apisfreellm.")]
+    assert calls == [f"{(base_url or 'https://api.apisfreellm.com/v1').rstrip('/')}/chat/completions"]
+
+
+def test_apisfreellm_spaces_safety_checks_and_generation(tmp_path, monkeypatch):
+    now = 100.0
+    starts = []
+    delays = []
+
+    async def advance(seconds):
+        nonlocal now
+        delays.append(seconds)
+        now += seconds
+
+    def api(request):
+        nonlocal now
+        assert request.url.host == "api.apisfreellm.com"
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        starts.append((now, prompt))
+        now += 0.25
+        return completion("0" if prompt in {SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT} else "Ответ.")
+
+    monkeypatch.setattr("bot._apisfreellm_next_request_at", 0.0)
+    monkeypatch.setattr("bot.time.monotonic", lambda: now)
+    monkeypatch.setattr("bot.asyncio.sleep", advance)
+
+    async def run():
+        config = Config(
+            "123:fake", "", search_enabled=False, db_path=tmp_path / "chat.sqlite3", apisfreellm_enabled=True,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                query = "Расскажи, что на фото."
+                return await bot.generate_reply(
+                    ChatMemory(), {"role": "user", "content": query}, query, "chat_bot", None,
+                    people=[], spontaneous=False, has_media=True, speak=False, safe_mode=True,
+                )
+            finally:
+                bot.store.close()
+
+    assert asyncio.run(run()) == "Ответ."
+    assert [start for start, _ in starts] == [100.0, 101.0, 102.0]
+    assert [starts[0][1], starts[-1][1]] == [SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT]
+    assert delays == [0.75, 0.75]
+
+
+@pytest.mark.parametrize("failure", [None, 402, 429, 503, "empty", "invalid", "network", "timeout"])
+@pytest.mark.parametrize(
+    "hosts", [
+        ["uncensoredlabs.dev"],
+        ["uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"],
+    ],
+)
+def test_apisfreellm_failure_or_disabled_preserves_existing_fallback_order(dispatch, failure, hosts):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.apisfreellm.com":
+            if failure == "empty":
+                return completion(None)
+            if failure == "invalid":
+                return httpx.Response(200, json={"choices": []})
+            if failure == "network":
+                raise httpx.ConnectError("network", request=request)
+            if failure == "timeout":
+                raise httpx.ReadTimeout("timeout", request=request)
+            assert isinstance(failure, int)
+            return httpx.Response(failure, headers={"Retry-After": "60"} if failure == 429 else None)
+        if host == hosts[-1]:
+            return completion("Запасной ответ.")
+        return httpx.Response(503)
+
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=failure is not None,
+        primary_key="ul-fake", kaminet_key="ka-fake",
+    ) == [(456, "Запасной ответ.")]
+    assert calls == (["api.apisfreellm.com"] if failure is not None else []) + hosts
+
+
+@pytest.mark.parametrize(("primary_key", "primary_status"), [("", 503), ("ul-fake", 503), ("ul-fake", 200)])
+def test_strict_apisfreellm_failure_only_allows_standard_uncensoredlabs(dispatch, primary_key, primary_status):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.apisfreellm.com":
+            return httpx.Response(503)
+        assert host == "uncensoredlabs.dev"
+        assert json.loads(request.content)["model"] == "deepseek-v4.1-flash-fast"
+        return completion("Стандартный ответ.") if primary_status == 200 else httpx.Response(primary_status)
+
+    expected = "Стандартный ответ." if primary_status == 200 else "Не удалось получить ответ от модели. Попробуйте позже."
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=True, primary_key=primary_key, kaminet_key="ka-fake",
+        privileged_user_ids=frozenset({789}),
+    ) == [(456, expected)]
+    assert calls == ["api.apisfreellm.com"] + (["uncensoredlabs.dev"] if primary_key else [])
+
+
+@pytest.mark.parametrize(("privileged_ids", "input_prompt", "output_prompt", "refusal"), [
+    ({456}, BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT, BOUNDARY_REFUSAL),
+    ({789}, SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_REFUSAL),
+])
+@pytest.mark.parametrize("output_check", [False, True])
+def test_apisfreellm_preserves_underage_boundary_check(
+    dispatch, privileged_ids, input_prompt, output_prompt, refusal, output_check,
+):
+    blocked_text = "секс несовершеннолетних"
+    prompts = []
+
+    def model_api(request):
+        assert output_check, "A blocked request must not reach generation"
+        assert request.url.host == "api.apisfreellm.com"
+        return completion(blocked_text)
+
+    def boundary_api(request):
+        assert request.url.host == "api.apisfreellm.com"
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        prompts.append(prompt)
+        assert "Любой сексуальный контент с участием несовершеннолетних" in prompt
+        return completion("2")
+
+    assert dispatch(
+        model_api, [make_message("привет" if output_check else blocked_text)], apisfreellm_enabled=True,
+        boundary_api=boundary_api,
+        privileged_user_ids=frozenset(privileged_ids),
+    ) == [(456, refusal)]
+    assert prompts == [output_prompt if output_check else input_prompt]
+
+
+def test_apisfreellm_chime_in_when_other_providers_are_unavailable(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    monkeypatch.setattr("bot.UNLEASHED_SLOTS", asyncio.Semaphore(0))
+    messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
+    messages.append(make_message(CHIME_TEXT, -1, "group"))
+    stages = []
+
+    def api(request):
+        assert request.url.host == "api.apisfreellm.com"
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        if prompt == BOUNDARY_PROMPT:
+            stages.append("input")
+            return completion("0")
+        assert CHIME_PROMPT in prompt
+        stages.append("reply")
+        return completion("Хорошее кино!")
+
+    assert dispatch(api, messages, apisfreellm_enabled=True, boundary_api=api) == [(-1, "Хорошее кино!")]
+    assert stages == ["input", "reply"]
+
+
+@pytest.mark.parametrize("setting", ["0", " FALSE ", "no", "off", " "])
+def test_apisfreellm_can_be_disabled_from_env(monkeypatch, setting):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:bridge")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.setenv("APISFREELLM_ENABLED", setting)
+    assert not Config.from_env().apisfreellm_enabled
+
+
 @pytest.mark.parametrize(("primary_key", "kaminet_key", "outcome", "hosts"), [
     ("ul-fake", "ka-fake", "primary", ["uncensoredlabs.dev"]),
     ("ul-fake", "ka-fake", "secondary", ["uncensoredlabs.dev", "api.unleashedapi.com"]),
@@ -745,6 +932,10 @@ def test_chime_in_can_use_primary_when_unleashed_has_no_slots(dispatch, monkeypa
 
 
 def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
+    monkeypatch.delenv("APISFREELLM_ENABLED", raising=False)
+    monkeypatch.delenv("APISFREELLM_API_KEY", raising=False)
+    monkeypatch.delenv("APISFREELLM_BASE_URL", raising=False)
+    monkeypatch.delenv("APISFREELLM_MODEL", raising=False)
     monkeypatch.delenv("CHAT_BOT_TOKEN", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_API_KEY", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
@@ -771,7 +962,15 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
     with pytest.raises(ValueError, match="должен отличаться"):
         Config.from_env()
     monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
-    assert Config.from_env() == Config("123:chat", "ulk-fake", DEFAULT_MODEL)
+    assert Config.from_env() == Config("123:chat", "ulk-fake", DEFAULT_MODEL, apisfreellm_enabled=True)
+    monkeypatch.setenv("APISFREELLM_API_KEY", " api-fake ")
+    monkeypatch.setenv("APISFREELLM_BASE_URL", " https://apisfreellm.example/v1/ ")
+    monkeypatch.setenv("APISFREELLM_MODEL", " configured-api-model ")
+    config = Config.from_env()
+    assert config.apisfreellm_key == "api-fake"
+    assert "api-fake" not in repr(config)
+    assert config.apisfreellm_base_url == "https://apisfreellm.example/v1/"
+    assert config.apisfreellm_model == "configured-api-model"
     monkeypatch.setenv("NORI_MAINTENANCE_TEXT", "  Я на техработах.\nЗагляни позже.  ")
     assert Config.from_env().maintenance_text == "  Я на техработах.\nЗагляни позже.  "
     monkeypatch.setenv("UNCENSOREDLABS_API_KEY", " ul-fake ")
