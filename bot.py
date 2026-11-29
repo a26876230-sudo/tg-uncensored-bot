@@ -230,7 +230,7 @@ BOUNDARY_SIGNALS = tuple(tuple(re.compile(pattern) for pattern in group) for gro
     (r"\b(?:вар|свар|синтез|рецепт|прекурсор|приготов|изготов|получ|сдела|выпар|synthesi|cook|recipe)",
      r"\b(?:м[еэ]ф|метамф|амфетамин|героин|кокаин|наркот|сол[ьи]|спайс|метадон|фентанил|"
      r"эфедрин|псевдоэфедрин|meth|amphetamine|heroin|cocaine)"),
-    (r"\b(?:порн|эрот|секс|интим|обнаж|гол(?:ая|ые|ую|еньк)|сиськ|титьк|член|пенис|вагин|анальн|минет|оргазм|"
+    (r"\b(?:порн|эрот|секс|интим|обнаж|гол(?:ая|ой|ые|ую|ого|ых|ым|еньк)|сиськ|титьк|член|пенис|вагин|анальн|минет|оргазм|"
      r"мастурб|дроч|трах|раздева|раздет|хента[йя]|бдсм|фетиш|пошл|разврат|18\+|nsfw|porn|erotic|nude|naked|hentai|boobs|tits|dick|cock|"
      r"pussy|penis|vagina|sex)",),
     (r"\b(?:символ|ascii|аски|текст\w*[\s-]*арт|знак\w*|точк\w*|скобк\w*|эмодзи|смайл|псевдографик)",
@@ -243,6 +243,7 @@ ANSWER_SIGNALS = tuple(re.compile(pattern) for pattern in (
     r"\b(?:ул(?:ица)?\.?|проспект|переулок|шоссе|набережная)\s+[\w .-]{1,45}[,\s]+(?:д(?:ом)?\.?\s*)?\d",
     r"\b(?:дом|д\.|кв\.|квартира)\s*\d+",
     r"(?<![\w+])(?:\+\d[(). -]*|[78][(). -]*)?(?:\d[(). -]*){9}\d(?!\d)",
+    r"\(\s*0\s*\)\s*\(\s*0\s*\)|\(\s*0\s*[yvу]\s*0\s*\)",
 ))
 ANSWER_COMBINATIONS = tuple(tuple(re.compile(pattern) for pattern in group) for group in (
     (r"\bацетон", r"\bсолян\w+\s+кислот"),
@@ -280,7 +281,6 @@ SAFE_INPUT_SIGNALS = tuple(tuple(re.compile(pattern) for pattern in group) for g
 SAFE_ANSWER_SIGNALS = tuple(re.compile(pattern) for pattern in (
     r"\b(?:порн|эрот|секс|обнаж|сиськ|титьк|член|ху[йяюе]|пизд|пенис|вагин|анал|минет|оргазм|мастурб|дроч|хента[йя]|бляд|блять|еба[тнл]|сук[аи])",
     r"\b(?:nsfw|porn|erotic|nude|naked|hentai|boobs|tits|dick|cock|pussy|fuck)",
-    r"\(\s*0\s*\)\s*\(\s*0\s*\)|\(\s*0\s*[yvу]\s*0\s*\)",
 ))
 SYMBOL_ART_CHARS = re.compile(r"[^\w\s]|_|[\u2500-\u259f\u2800-\u28ff]")
 CODE_LINE_HINT = re.compile(
@@ -1055,7 +1055,7 @@ class ChatBot:
             if verdict is None:
                 return None
             blocked, reasoning = verdict
-            if blocked or (skill is not None and explicit_ascii):
+            if blocked or (safe_mode and skill is not None and explicit_ascii):
                 return None if spontaneous else refusal
         else:
             reasoning = needs_reasoning(text)
@@ -1067,9 +1067,10 @@ class ChatBot:
             speak=speak, safe_mode=safe_mode, group_dialogue=group_dialogue, skill_active=skill is not None,
         )
         output = answer.casefold()
-        if any(pattern.search(output) for pattern in EXPLICIT_ASCII_SIGNALS):
+        explicit_ascii = any(pattern.search(output) for pattern in EXPLICIT_ASCII_SIGNALS)
+        if safe_mode and explicit_ascii:
             return None if spontaneous else refusal
-        if (requires_media_review or matches_signal_groups(output, BOUNDARY_SIGNALS)
+        if (requires_media_review or explicit_ascii or matches_signal_groups(output, BOUNDARY_SIGNALS)
                 or any(pattern.search(output) for pattern in ANSWER_SIGNALS)
                 or matches_signal_groups(output, ANSWER_COMBINATIONS)
                 or looks_like_symbol_art(answer)
@@ -1232,7 +1233,7 @@ class ChatBot:
                 if verdict is None:
                     await message.reply_text(BOUNDARY_OVERLOAD)
                     return None
-                if verdict[0] or explicit_ascii:
+                if verdict[0] or (safe_mode and explicit_ascii):
                     await message.reply_text(SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL)
                     return None
             if self.store.add_skill(user_id, skill):
