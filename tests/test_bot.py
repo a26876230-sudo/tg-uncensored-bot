@@ -35,6 +35,7 @@ def make_message(text, chat_id=456, chat_type="private", **fields):
 @pytest.fixture
 def dispatch(monkeypatch, tmp_path):
     monkeypatch.setattr("bot.random.random", lambda: 1.0)
+    monkeypatch.setattr("bot.wait_for_apisfreellm_request", AsyncMock())
     sent = []
     typing_callback = None
     download_callback = None
@@ -636,6 +637,49 @@ def test_apisfreellm_is_tried_first_without_a_key(dispatch, base_url):
         primary_key="ul-fake", kaminet_key="ka-fake",
     ) == [(456, "Ответ apisfreellm.")]
     assert calls == [f"{(base_url or 'https://api.apisfreellm.com/v1').rstrip('/')}/chat/completions"]
+
+
+def test_apisfreellm_spaces_safety_checks_and_generation(tmp_path, monkeypatch):
+    now = 100.0
+    starts = []
+    delays = []
+
+    async def advance(seconds):
+        nonlocal now
+        delays.append(seconds)
+        now += seconds
+
+    def api(request):
+        nonlocal now
+        assert request.url.host == "api.apisfreellm.com"
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        starts.append((now, prompt))
+        now += 0.25
+        return completion("0" if prompt in {SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT} else "Ответ.")
+
+    monkeypatch.setattr("bot._apisfreellm_next_request_at", 0.0)
+    monkeypatch.setattr("bot.time.monotonic", lambda: now)
+    monkeypatch.setattr("bot.asyncio.sleep", advance)
+
+    async def run():
+        config = Config(
+            "123:fake", "", search_enabled=False, db_path=tmp_path / "chat.sqlite3", apisfreellm_enabled=True,
+        )
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                query = "Расскажи, что на фото."
+                return await bot.generate_reply(
+                    ChatMemory(), {"role": "user", "content": query}, query, "chat_bot", None,
+                    people=[], spontaneous=False, has_media=True, speak=False, safe_mode=True,
+                )
+            finally:
+                bot.store.close()
+
+    assert asyncio.run(run()) == "Ответ."
+    assert [start for start, _ in starts] == [100.0, 101.0, 102.0]
+    assert [starts[0][1], starts[-1][1]] == [SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT]
+    assert delays == [0.75, 0.75]
 
 
 @pytest.mark.parametrize("failure", [None, 402, 429, 503, "empty", "invalid", "network", "timeout"])

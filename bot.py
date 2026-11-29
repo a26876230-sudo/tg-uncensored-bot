@@ -87,7 +87,10 @@ BOUNDARY_REFUSAL = "Не, с этим не помогу."
 SAFE_REFUSAL = "Извини, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
 APISFREELLM_SLOTS = asyncio.Semaphore(2)
+APISFREELLM_PACING_LOCK = asyncio.Lock()
+APISFREELLM_MIN_INTERVAL = 1.0
 APISFREELLM_TIMEOUT = 10
+_apisfreellm_next_request_at = 0.0
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -644,6 +647,14 @@ class UnleashedBusy(Exception):
     pass
 
 
+async def wait_for_apisfreellm_request():
+    global _apisfreellm_next_request_at
+    async with APISFREELLM_PACING_LOCK:
+        while (delay := _apisfreellm_next_request_at - time.monotonic()) > 0:
+            await asyncio.sleep(delay)
+        _apisfreellm_next_request_at = time.monotonic() + APISFREELLM_MIN_INTERVAL
+
+
 def quota_window(response: httpx.Response) -> str | None:
     try:
         window = response.json()["error"]["window"]
@@ -818,12 +829,14 @@ class ChatBot:
             timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
             apisfreellm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
             try:
-                async with APISFREELLM_SLOTS, asyncio.timeout(timeout):
-                    response = await self.http.post(
-                        f"{self.config.apisfreellm_base_url.rstrip('/')}/chat/completions",
-                        headers={"Authorization": f"Bearer {self.config.apisfreellm_key}"},
-                        json={"model": self.config.apisfreellm_model, "messages": messages, **apisfreellm_options},
-                    )
+                async with APISFREELLM_SLOTS:
+                    await wait_for_apisfreellm_request()
+                    async with asyncio.timeout(timeout):
+                        response = await self.http.post(
+                            f"{self.config.apisfreellm_base_url.rstrip('/')}/chat/completions",
+                            headers={"Authorization": f"Bearer {self.config.apisfreellm_key}"},
+                            json={"model": self.config.apisfreellm_model, "messages": messages, **apisfreellm_options},
+                        )
                 answer = self.completion_text(response, mark_truncated)
                 if validate is not None:
                     validate(answer)
