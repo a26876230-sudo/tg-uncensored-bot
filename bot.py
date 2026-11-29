@@ -38,9 +38,7 @@ KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
-DEFAULT_KAMINET_CHAT_MODEL = "(R) gpt-4.1"
-DEFAULT_KAMINET_BOUNDARY_MODEL = "(R) gpt-4.1-mini"
-DEFAULT_KAMINET_SUMMARY_MODEL = "(R) gpt-4.1-mini"
+DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
 NORI_COMMAND = re.compile(r"^/nori(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -336,9 +334,9 @@ class Config:
     privileged_user_ids: frozenset[int] = frozenset()
     maintenance_text: str = ""
     kaminet_key: str = field(default="", repr=False)
-    kaminet_chat_model: str = DEFAULT_KAMINET_CHAT_MODEL
-    kaminet_boundary_model: str = DEFAULT_KAMINET_BOUNDARY_MODEL
-    kaminet_summary_model: str = DEFAULT_KAMINET_SUMMARY_MODEL
+    kaminet_chat_model: str = DEFAULT_KAMINET_MODEL
+    kaminet_boundary_model: str = DEFAULT_KAMINET_MODEL
+    kaminet_summary_model: str = DEFAULT_KAMINET_MODEL
 
     @classmethod
     def from_env(cls):
@@ -373,9 +371,9 @@ class Config:
             uncensoredlabs_safe_model=safe_model, privileged_user_ids=frozenset(map(int, ids)),
             maintenance_text=os.environ.get("NORI_MAINTENANCE_TEXT", ""),
             kaminet_key=os.environ.get("KAMINET_API_KEY", "").strip(),
-            kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_CHAT_MODEL,
-            kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_BOUNDARY_MODEL,
-            kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_SUMMARY_MODEL,
+            kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
+            kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
+            kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
         )
 
 

@@ -55,7 +55,7 @@ docker logs -f telegram-bridge
 - `UNCENSOREDLABS_MODEL` — отдельный идентификатор модели UncensoredLabs (по умолчанию `deepseek-v4.1-flash-abliterated-fast`).
 - `UNCENSOREDLABS_SAFE_MODEL` — стандартная, не abliterated модель UncensoredLabs (по умолчанию `deepseek-v4.1-flash-fast`).
 - `KAMINET_API_KEY` — необязательный ключ [kaminet](https://ai.kaminet.xyz/v1) для последней попытки, когда настроенные UncensoredLabs и UnleashedAPI не смогли выполнить запрос.
-- `KAMINET_CHAT_MODEL`, `KAMINET_BOUNDARY_MODEL`, `KAMINET_SUMMARY_MODEL` — модели kaminet для ответа, проверки запроса или черновика и пересказа истории соответственно (по умолчанию `(R) gpt-4.1`, `(R) gpt-4.1-mini`, `(R) gpt-4.1-mini`).
+- `KAMINET_CHAT_MODEL`, `KAMINET_BOUNDARY_MODEL`, `KAMINET_SUMMARY_MODEL` — модели kaminet для ответа, проверки запроса или черновика и пересказа истории соответственно (по умолчанию везде `(R) gpt-4o-mini`). Для переопределения укажите модель, доступную вашему ключу Kaminet.
 - `NORI_PRIVILEGED_USER_IDS` — Telegram **user ID** через запятую, например `123456789,987654321`. Список можно пополнить в окружении без изменения кода. Если переменная пуста или не задана, все адресованные ответы сохраняют прежний режим; при старте Нори сообщит об этом в журнале.
 - `KEENABLE_SEARCH_ENABLED=0` — отключает веб-поиск (по умолчанию включён).
 - `KEENABLE_API_KEY` — необязательный ключ [Keenable](https://docs.keenable.ai/api-keys); без него используется публичный поиск.
