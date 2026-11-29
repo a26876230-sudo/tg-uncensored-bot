@@ -105,7 +105,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key="", on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None,
+        kaminet_key="", kaminet_models=None, ccode_key="", ccode_base_url=None,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -116,12 +116,14 @@ def dispatch(monkeypatch, tmp_path):
 
         async def process():
             provider = {"uncensoredlabs_model": primary_model} if primary_model else {}
+            if ccode_base_url is not None:
+                provider["ccode_base_url"] = ccode_base_url
             config = Config(
                 "123:fake", "ulk-fake", model, search_enabled, keenable_key, name,
                 tmp_path / "chat.sqlite3", groq_key=groq_key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, ccode_key=ccode_key, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -131,7 +133,9 @@ def dispatch(monkeypatch, tmp_path):
             boundary_transport = httpx.MockTransport(boundary_api or default_boundary)
 
             async def route(request):
-                if request.url.host in {"api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz"}:
+                if request.url.host in {
+                    httpx.URL(config.ccode_base_url).host, "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz",
+                }:
                     first = json.loads(request.content)["messages"][0]["content"]
                     if first in {
                         BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT,
@@ -613,6 +617,131 @@ def test_completion_without_primary_key_uses_only_existing_provider(dispatch):
     assert dispatch(api, [make_message("привет")], model="configured-unleashed-model") == [(456, "Запасной ответ.")]
 
 
+@pytest.mark.parametrize("ccode_base_url", [None, "https://ccode.example/v1/"])
+def test_ccode_is_tried_first(dispatch, ccode_base_url):
+    calls = []
+
+    def api(request):
+        calls.append(str(request.url))
+        assert request.headers["Authorization"] == "Bearer cc-fake"
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek-v4.1-flash"
+        assert body["messages"][-1] == {"role": "user", "content": "привет"}
+        assert "reasoning_effort" not in body
+        return completion("Ответ ccode.")
+
+    assert dispatch(
+        api, [make_message("привет")], ccode_key="cc-fake", ccode_base_url=ccode_base_url,
+        primary_key="ul-fake", kaminet_key="ka-fake",
+    ) == [(456, "Ответ ccode.")]
+    assert calls == [f"{(ccode_base_url or 'https://api.ccode.si/v1').rstrip('/')}/chat/completions"]
+
+
+@pytest.mark.parametrize("failure", [None, 402, 429, 503, "empty", "network"])
+@pytest.mark.parametrize(
+    "hosts", [
+        ["uncensoredlabs.dev"],
+        ["uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"],
+    ],
+)
+def test_ccode_failure_or_no_key_preserves_existing_fallback_order(dispatch, failure, hosts):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.ccode.si":
+            if failure == "empty":
+                return completion(None)
+            if failure == "network":
+                raise httpx.ConnectError("network", request=request)
+            assert isinstance(failure, int)
+            return httpx.Response(failure)
+        if host == hosts[-1]:
+            return completion("Запасной ответ.")
+        return httpx.Response(503)
+
+    assert dispatch(
+        api, [make_message("привет")], ccode_key="cc-fake" if failure is not None else "",
+        primary_key="ul-fake", kaminet_key="ka-fake",
+    ) == [(456, "Запасной ответ.")]
+    assert calls == (["api.ccode.si"] if failure is not None else []) + hosts
+
+
+@pytest.mark.parametrize(("primary_key", "primary_status"), [("", 503), ("ul-fake", 503), ("ul-fake", 200)])
+def test_strict_ccode_failure_only_allows_standard_uncensoredlabs(dispatch, primary_key, primary_status):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.ccode.si":
+            return httpx.Response(503)
+        assert host == "uncensoredlabs.dev"
+        assert json.loads(request.content)["model"] == "deepseek-v4.1-flash-fast"
+        return completion("Стандартный ответ.") if primary_status == 200 else httpx.Response(primary_status)
+
+    expected = "Стандартный ответ." if primary_status == 200 else "Не удалось получить ответ от модели. Попробуйте позже."
+    assert dispatch(
+        api, [make_message("привет")], ccode_key="cc-fake", primary_key=primary_key, kaminet_key="ka-fake",
+        privileged_user_ids=frozenset({789}),
+    ) == [(456, expected)]
+    assert calls == ["api.ccode.si"] + (["uncensoredlabs.dev"] if primary_key else [])
+
+
+@pytest.mark.parametrize(("privileged_ids", "input_prompt", "output_prompt", "refusal"), [
+    ({456}, BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT, BOUNDARY_REFUSAL),
+    ({789}, SAFE_BOUNDARY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_REFUSAL),
+])
+@pytest.mark.parametrize("output_check", [False, True])
+def test_ccode_preserves_underage_boundary_check(
+    dispatch, privileged_ids, input_prompt, output_prompt, refusal, output_check,
+):
+    blocked_text = "секс несовершеннолетних"
+    prompts = []
+
+    def model_api(request):
+        assert output_check, "A blocked request must not reach generation"
+        assert request.url.host == "api.ccode.si"
+        return completion(blocked_text)
+
+    def boundary_api(request):
+        assert request.url.host == "api.ccode.si"
+        body = json.loads(request.content)
+        prompt = body["messages"][0]["content"]
+        prompts.append(prompt)
+        assert "Любой сексуальный контент с участием несовершеннолетних" in prompt
+        return completion("2")
+
+    assert dispatch(
+        model_api, [make_message("привет" if output_check else blocked_text)], ccode_key="cc-fake",
+        boundary_api=boundary_api,
+        privileged_user_ids=frozenset(privileged_ids),
+    ) == [(456, refusal)]
+    assert prompts == [output_prompt if output_check else input_prompt]
+
+
+def test_ccode_chime_in_when_other_providers_are_unavailable(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    monkeypatch.setattr("bot.UNLEASHED_SLOTS", asyncio.Semaphore(0))
+    messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
+    messages.append(make_message(CHIME_TEXT, -1, "group"))
+    stages = []
+
+    def api(request):
+        assert request.url.host == "api.ccode.si"
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        if prompt == BOUNDARY_PROMPT:
+            stages.append("input")
+            return completion("0")
+        assert CHIME_PROMPT in prompt
+        stages.append("reply")
+        return completion("Хорошее кино!")
+
+    assert dispatch(api, messages, ccode_key="cc-fake", boundary_api=api) == [(-1, "Хорошее кино!")]
+    assert stages == ["input", "reply"]
+
+
 @pytest.mark.parametrize(("primary_key", "kaminet_key", "outcome", "hosts"), [
     ("ul-fake", "ka-fake", "primary", ["uncensoredlabs.dev"]),
     ("ul-fake", "ka-fake", "secondary", ["uncensoredlabs.dev", "api.unleashedapi.com"]),
@@ -745,6 +874,9 @@ def test_chime_in_can_use_primary_when_unleashed_has_no_slots(dispatch, monkeypa
 
 
 def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
+    monkeypatch.delenv("CCODE_API_KEY", raising=False)
+    monkeypatch.delenv("CCODE_BASE_URL", raising=False)
+    monkeypatch.delenv("CCODE_MODEL", raising=False)
     monkeypatch.delenv("CHAT_BOT_TOKEN", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_API_KEY", raising=False)
     monkeypatch.delenv("UNCENSOREDLABS_MODEL", raising=False)
@@ -772,6 +904,14 @@ def test_config_uses_only_chat_token_and_allows_model_override(monkeypatch):
         Config.from_env()
     monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
     assert Config.from_env() == Config("123:chat", "ulk-fake", DEFAULT_MODEL)
+    monkeypatch.setenv("CCODE_API_KEY", " cc-fake ")
+    monkeypatch.setenv("CCODE_BASE_URL", " https://ccode.example/v1/ ")
+    monkeypatch.setenv("CCODE_MODEL", " configured-ccode-model ")
+    config = Config.from_env()
+    assert config.ccode_key == "cc-fake"
+    assert "cc-fake" not in repr(config)
+    assert config.ccode_base_url == "https://ccode.example/v1/"
+    assert config.ccode_model == "configured-ccode-model"
     monkeypatch.setenv("NORI_MAINTENANCE_TEXT", "  Я на техработах.\nЗагляни позже.  ")
     assert Config.from_env().maintenance_text == "  Я на техработах.\nЗагляни позже.  "
     monkeypatch.setenv("UNCENSOREDLABS_API_KEY", " ul-fake ")

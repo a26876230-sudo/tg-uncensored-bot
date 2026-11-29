@@ -32,10 +32,12 @@ from telegram_common import split_text
 
 
 LOG = logging.getLogger(__name__)
+DEFAULT_CCODE_BASE_URL = "https://api.ccode.si/v1"
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
+DEFAULT_CCODE_MODEL = "deepseek-v4.1-flash"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
 DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
@@ -83,6 +85,8 @@ BOUNDARY_TIMEOUT = 5
 BOUNDARY_REFUSAL = "Не, с этим не помогу."
 SAFE_REFUSAL = "Извини, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
+CCODE_SLOTS = asyncio.Semaphore(4)
+CCODE_TIMEOUT = 10
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -340,6 +344,9 @@ class Config:
     kaminet_chat_model: str = DEFAULT_KAMINET_MODEL
     kaminet_boundary_model: str = DEFAULT_KAMINET_MODEL
     kaminet_summary_model: str = DEFAULT_KAMINET_MODEL
+    ccode_key: str = field(default="", repr=False)
+    ccode_base_url: str = DEFAULT_CCODE_BASE_URL
+    ccode_model: str = DEFAULT_CCODE_MODEL
 
     @classmethod
     def from_env(cls):
@@ -377,6 +384,9 @@ class Config:
             kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
+            ccode_key=os.environ.get("CCODE_API_KEY", "").strip(),
+            ccode_base_url=os.environ.get("CCODE_BASE_URL", "").strip() or DEFAULT_CCODE_BASE_URL,
+            ccode_model=os.environ.get("CCODE_MODEL", "").strip() or DEFAULT_CCODE_MODEL,
         )
 
 
@@ -690,7 +700,8 @@ class ChatBot:
             memory.messages_since_reply < CHIME_MIN_MESSAGES
             or now < max(memory.next_chime_at, self.next_chime_at)
             or not (
-                (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
+                (self.config.ccode_key and not CCODE_SLOTS.locked())
+                or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
                 or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
             )
             or text.startswith("/")
@@ -797,8 +808,33 @@ class ChatBot:
         validate: Callable[[str], object] | None = None, safe_model: bool = False,
         allow_fallback: bool = True, kaminet_model: str | None = None, **options,
     ) -> str:
-        primary_skipped = bool(self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked())
-        if self.config.uncensoredlabs_key and not primary_skipped:
+        ccode_skipped = bool(self.config.ccode_key and skip_if_busy and CCODE_SLOTS.locked())
+        if self.config.ccode_key and not ccode_skipped:
+            timeout = CCODE_TIMEOUT if request_timeout is None else min(CCODE_TIMEOUT, request_timeout)
+            ccode_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with CCODE_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{self.config.ccode_base_url.rstrip('/')}/chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.ccode_key}"},
+                        json={"model": self.config.ccode_model, "messages": messages, **ccode_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("ccode: %s", failure)
+                if not allow_fallback and not self.config.uncensoredlabs_key:
+                    raise
+            else:
+                LOG.info("Ответ модели: ccode")
+                return answer
+
+        uncensoredlabs_skipped = bool(
+            self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
+        )
+        if self.config.uncensoredlabs_key and not uncensoredlabs_skipped:
             primary_options = {"reasoning_effort": "none", **options}
             primary_model = self.config.uncensoredlabs_safe_model if safe_model else self.config.uncensoredlabs_model
             base_timeout = UNCENSOREDLABS_TIMEOUT if allow_fallback else UNCENSOREDLABS_SAFE_TIMEOUT
@@ -837,13 +873,14 @@ class ChatBot:
                     LOG.info("Ответ модели: UncensoredLabs")
                     return answer
         elif not allow_fallback:
-            if skip_if_busy and self.config.uncensoredlabs_key and UNCENSOREDLABS_SLOTS.locked():
+            if ccode_skipped or uncensoredlabs_skipped:
                 raise UnleashedBusy
             LOG.warning("Строгий режим недоступен: не задан UNCENSOREDLABS_API_KEY.")
             raise ValueError("Для строгого режима требуется UNCENSOREDLABS_API_KEY.")
 
         unleashed_on_cooldown = (
-            skip_if_busy and self.config.uncensoredlabs_key and time.monotonic() < self.quota_cooldown_until
+            skip_if_busy and (self.config.ccode_key or self.config.uncensoredlabs_key)
+            and time.monotonic() < self.quota_cooldown_until
         )
         if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:
             raise UnleashedBusy
@@ -857,7 +894,7 @@ class ChatBot:
             if self.config.kaminet_key and validate is not None:
                 validate(answer)
         except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
-            if not self.config.kaminet_key or primary_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
+            if not self.config.kaminet_key or uncensoredlabs_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
                 raise
             failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
             LOG.warning("UnleashedAPI: %s, переключение на kaminet", failure)
@@ -1367,7 +1404,7 @@ class ChatBot:
             return
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
-            LOG.warning("UnleashedAPI: HTTP %s", status)
+            LOG.warning("Текстовая модель: HTTP %s", status)
             if spontaneous:
                 return
             memory.messages_since_reply = 0
@@ -1376,7 +1413,7 @@ class ChatBot:
             else:
                 await message.reply_text("Не удалось получить ответ от модели. Попробуйте позже.")
         except (TimeoutError, httpx.RequestError, ValueError) as exc:
-            LOG.warning("Ошибка UnleashedAPI: %s", type(exc).__name__)
+            LOG.warning("Ошибка текстовой модели: %s", type(exc).__name__)
             if spontaneous:
                 return
             memory.messages_since_reply = 0
