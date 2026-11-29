@@ -59,6 +59,7 @@ def test_resolve_style_supports_preset_with_extra_details_and_custom_style():
 @pytest.mark.parametrize(("query", "has_photo", "expected_kind", "expected_prompt"), [
     ("нарисуй картинку с рыжим котом", False, "generate", "рыжим котом"),
     ("нарисуй картинку с текстом С Новым годом", False, "generate", "текстом С Новым годом"),
+    ("сгенерируй картинку с набором дорожных знаков", False, "generate", "набором дорожных знаков"),
     ("Нори, сгенерируй изображение заката над морем", False, "generate", "заката над морем"),
     ("@chat_bot создай арт киберпанк-города", False, "generate", "киберпанк-города"),
     ("лего", True, "restyle", "лего"),
@@ -77,6 +78,7 @@ def test_parse_image_intent_matches_expected_requests(query, has_photo, expected
     ("нарисуй котика", False),
     ("сделай арт голой девушки из точек и скобок", False),
     ("сделай арт с помощью точек и скобок", False),
+    ("сделай арт из символа # в форме сердца", False),
     ("нарисуй картинку на python matplotlib", False),
     ("что на фото?", True),
     ("переведи текст с картинки", True),
