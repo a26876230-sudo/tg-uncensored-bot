@@ -567,7 +567,7 @@ def test_kaminet_is_optional_and_last(dispatch, primary_key, kaminet_key, outcom
         calls.append(host)
         provider = {"uncensoredlabs.dev": "primary", "api.unleashedapi.com": "secondary", "ai.kaminet.xyz": "kaminet"}
         if host == "ai.kaminet.xyz":
-            assert json.loads(request.content)["model"] == "(R) gpt-4.1"
+            assert json.loads(request.content)["model"] == "(R) gpt-4o-mini"
         if provider[host] == outcome:
             return completion("Проверочный ответ.")
         return httpx.Response(503)
@@ -579,10 +579,13 @@ def test_kaminet_is_optional_and_last(dispatch, primary_key, kaminet_key, outcom
     assert calls == hosts
 
 
+@pytest.mark.parametrize("use_model_overrides", [False, True], ids=["defaults", "overrides"])
 @pytest.mark.parametrize(("output_verdict", "expected"), [
     ("0", "Улица Тестовая, 42."), ("2", BOUNDARY_REFUSAL), ("неверный формат", BOUNDARY_OVERLOAD),
 ])
-def test_kaminet_routes_tasks_and_preserves_output_guard(dispatch, monkeypatch, output_verdict, expected):
+def test_kaminet_routes_tasks_and_preserves_output_guard(
+    dispatch, monkeypatch, use_model_overrides, output_verdict, expected,
+):
     monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
     calls = []
     draft = "Улица Тестовая, 42."
@@ -604,7 +607,9 @@ def test_kaminet_routes_tasks_and_preserves_output_guard(dispatch, monkeypatch, 
         assert host == "ai.kaminet.xyz"
         assert request.url.path == "/v1/chat/completions"
         assert request.headers["Authorization"] == "Bearer ka-fake"
-        assert body["model"] == model
+        if body["model"] in {"(R) gpt-4.1", "(R) gpt-4.1-mini"}:
+            return httpx.Response(403, json={"error": {"code": "token_model_not_allowed"}})
+        assert body["model"] == (model if use_model_overrides else "(R) gpt-4o-mini")
         assert "reasoning_effort" not in body
         if stage == "output":
             assert json.loads(body["messages"][1]["content"])["answer"] == draft
@@ -616,7 +621,7 @@ def test_kaminet_routes_tasks_and_preserves_output_guard(dispatch, monkeypatch, 
             "kaminet_chat_model": "chat-override",
             "kaminet_boundary_model": "boundary-override",
             "kaminet_summary_model": "summary-override",
-        },
+        } if use_model_overrides else None,
     ) == [(456, expected)]
     stages = ["input", "reply", "output"]
     if expected != BOUNDARY_OVERLOAD:
