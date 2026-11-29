@@ -13,7 +13,7 @@ from telegram.request import HTTPXRequest
 from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
-    DEFAULT_BOT_NAME, DEFAULT_MODEL, SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
+    DEFAULT_BOT_NAME, DEFAULT_MODEL, GROUP_REPLY_PROMPT, SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
@@ -199,7 +199,7 @@ def test_group_skill_is_scoped_to_addressed_sender_and_topic(dispatch):
 
     def model_api(request):
         prompts.append(json.loads(request.content)["messages"])
-        return completion("Ответ.")
+        return completion("Начнём. [next] Какой фильм вам нравится?" if len(prompts) == 1 else "Ответ.")
 
     def topic(text, thread=11, sender=USER, chat_id=-100123):
         return make_message(
@@ -223,10 +223,13 @@ def test_group_skill_is_scoped_to_addressed_sender_and_topic(dispatch):
     assert sent[:3] == [
         (-100123, "Навык «Кино» сохранён."),
         (-100123, "Навык не найден. Список: /skills."),
-        (-100123, "Ответ."),
+        (-100123, "Начнём.\n\nКакой фильм вам нравится?"),
     ]
     assert len(prompts) == 6
     assert [instructions in prompt[-1]["content"] for prompt in prompts] == [True, True, False, False, False, False]
+    assert GROUP_REPLY_PROMPT in prompts[0][0]["content"]
+    assert {"role": "assistant", "content": sent[2][1]} in prompts[1]
+    assert all("Какой фильм вам нравится?" not in str(prompt) for prompt in prompts[2:])
     assert "Не обращаюсь к боту" not in str(prompts[1])
     assert sent[-2] == (-100123, "Навык «Кино» удалён.")
 
@@ -288,6 +291,13 @@ def test_skill_limits_and_builtin_names_are_enforced_without_model_calls(dispatc
     assert [text for _, text in sent[-3:]] == [
         "Можно сохранить до 12 своих навыков.", "Навык «Пример 0» удалён.", "Навык «Пример 12» сохранён.",
     ]
+
+
+def group_background(message):
+    assert message["role"] == "system"
+    label, content = message["content"].split("\n", 1)
+    assert label.startswith("Фон группы")
+    return json.loads(content)
 
 
 @pytest.mark.parametrize(("chat_type", "chat_id", "fields", "ids", "privileged"), [
@@ -1065,7 +1075,9 @@ def test_dispatches_only_private_or_addressed_group_messages(dispatch):
         assert request.headers["Authorization"] == "Bearer ulk-fake"
         payload = json.loads(request.content)
         assert payload["model"] == "selected-model"
-        assert payload["messages"][0] == {"role": "system", "content": f"{SYSTEM_PROMPT}\nТебя зовут Нори."}
+        group = payload["messages"][-1]["content"].startswith("Owner:")
+        prompt = f"{SYSTEM_PROMPT}\n{GROUP_REPLY_PROMPT}" if group else SYSTEM_PROMPT
+        assert payload["messages"][0] == {"role": "system", "content": f"{prompt}\nТебя зовут Нори."}
         prompts.append(payload["messages"][1:])
         return completion("ответ")
 
@@ -1081,6 +1093,8 @@ def test_dispatches_only_private_or_addressed_group_messages(dispatch):
         (456, "ответ"), (-1, "ответ"), (-1, "ответ"), (456, "ответ"),
     ]
     answer = {"role": "assistant", "content": "ответ"}
+    for prompt in prompts[1:3]:
+        prompt[:1] = group_background(prompt[0])
     assert prompts == [
         [{"role": "user", "content": "привет приватно"}],
         [{"role": "user", "content": "Owner: я пишу всем"}, {"role": "user", "content": f"Owner: {mention}"}],
@@ -1423,6 +1437,7 @@ def test_boundary_checks_quote_before_search_and_saves_refused_exchange(dispatch
 
     def next_completion(request):
         history = json.loads(request.content)["messages"][1:-1]
+        history[:1] = group_background(history[0])
         assert history == [
             {"role": "user", "content": "Owner: пассивная реплика"},
             {"role": "user", "content": content},
@@ -1666,6 +1681,74 @@ def test_unleashed_request_slots_are_shared_and_waiting_does_not_consume_check_t
     asyncio.run(run())
 
 
+def test_addressed_group_reply_is_delivered_once(dispatch, monkeypatch):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    prompts = []
+
+    def model_api(request):
+        prompts.append(json.loads(request.content)["messages"])
+        return completion("А, поняла. [next] Ты не про меня.")
+
+    messages = [
+        make_message("обычное сообщение", -1, "group") for _ in range(CHIME_MIN_MESSAGES)
+    ]
+    messages.append(make_message(
+        "да не ты", -1, "group",
+        reply_to_message=make_message("Ладно, ухожу.", -1, "group", **{"from": BOT}),
+    ))
+
+    assert dispatch(model_api, messages) == [(-1, "А, поняла.\n\nТы не про меня.")]
+    assert len(prompts) == 1
+    assert CHIME_PROMPT not in prompts[0][0]["content"]
+
+
+def test_addressed_group_reply_preserves_code_when_it_cannot_fit_in_one_message(dispatch):
+    first = "Первый пример:\n\n```txt\n" + "🙂" * 1200 + "\n```"
+    second = "Второй пример:\n\n```txt\n" + "🙂" * 1200 + "\n```"
+    message = make_message("/nori покажи два примера", -1, "group")
+
+    assert dispatch(lambda request: completion(f"{first}\n[next]\n{second}"), [message]) == [
+        (-1, first), (-1, second),
+    ]
+
+
+@pytest.mark.parametrize(("chat_type", "followup_fields"), [
+    ("group", {}),
+    ("supergroup", {"message_thread_id": 123}),
+])
+def test_addressed_group_prompt_prioritizes_the_current_dialogue(dispatch, chat_type, followup_fields):
+    prompts = []
+    other_user = {"from": {**USER, "id": 789}}
+
+    def model_api(request):
+        prompts.append(json.loads(request.content)["messages"])
+        return completion(("Ладно, ухожу.", "Хорошее описание.", "А, ты не про меня.")[len(prompts) - 1])
+
+    dispatch(model_api, [
+        make_message("/nori не ему это говори", -1, chat_type),
+        make_message("/nori оцени описание Дилана", -1, chat_type, **other_user),
+        make_message("Внесено пять миллионов в казну клана", -1, chat_type, **other_user),
+    ])
+    followup = make_message(
+        "да не ты", -1, chat_type,
+        reply_to_message=make_message("Ладно, ухожу.", -1, chat_type, **{"from": BOT}),
+        **followup_fields,
+    )
+
+    assert dispatch(model_api, [followup]) == [(-1, "А, ты не про меня.")]
+    prompt = prompts[-1]
+    assert "текущему автору" in prompt[0]["content"]
+    assert prompt[-3:] == [
+        {"role": "user", "content": "Owner: /nori не ему это говори"},
+        {"role": "assistant", "content": "Ладно, ухожу."},
+        {"role": "user", "content": "Owner: да не ты\n\nЦитата из сообщения, на которое отвечают:\nЛадно, ухожу."},
+    ]
+    assert all(message["role"] == "system" for message in prompt[:-3])
+    background = group_background(prompt[1])
+    assert any("описание Дилана" in message["content"] for message in background)
+    assert any("казну клана" in message["content"] for message in background)
+
+
 def test_replies_include_quote_from_other_group_member(dispatch):
     prompts = []
 
@@ -1704,7 +1787,8 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
         expected_number = 1 if second_summary_fails else 2
         assert messages[1]["role"] == "system"
         assert messages[1]["content"].endswith(f'"пересказ {expected_number}"')
-        assert messages[2:-1] == [
+        assert len(messages) == 4
+        assert group_background(messages[2]) == [
             {"role": "user", "content": f"Owner: запись {i}"} for i in range(2, 102)
         ]
         assert messages[-1]["content"] == "Owner: Нори, что я говорил?"
@@ -1789,8 +1873,10 @@ def test_recreated_bot_loads_recent_messages_and_summary_for_the_same_chat(dispa
     ]) == [(-1, "помню"), (-2, "помню")]
     assert prompts[0][1]["role"] == "system"
     assert prompts[0][1]["content"].endswith('"Старые записи"')
-    assert prompts[0][2:-1] == [{"role": "user", "content": f"Owner: запись {i}"} for i in range(1, 101)]
-    assert prompts[1][1:-1] == [{"role": "user", "content": "Owner: другой разговор"}]
+    assert len(prompts[0]) == 4
+    assert len(prompts[1]) == 3
+    assert group_background(prompts[0][2]) == [{"role": "user", "content": f"Owner: запись {i}"} for i in range(1, 101)]
+    assert group_background(prompts[1][1]) == [{"role": "user", "content": "Owner: другой разговор"}]
 
 
 @pytest.mark.parametrize("key", ["", "keen-fake"])
