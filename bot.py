@@ -24,6 +24,10 @@ from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, Defaults, MessageHandler, filters
 
 from nori_media import MediaError, VISION_MODEL, VoiceSynthesizer, read_media
+from nori_skills import (
+    BUILTIN_SKILLS, SKILL_COMMAND, SKILL_INSTRUCTIONS_LIMIT, SKILL_LIMIT, SKILL_NAME_LIMIT, SKILL_PROMPT, SKILL_START,
+    Skill, normalize_skill_name,
+)
 from telegram_common import split_text
 
 
@@ -394,6 +398,26 @@ class ChatMemory:
 class AddressedQuery:
     text: str
     speak: bool = False
+    skill_command: str | None = None
+
+
+@dataclass(frozen=True)
+class SkillTurn:
+    request: MemoryEntry
+    reply: MemoryEntry
+    has_media: bool
+
+
+@dataclass
+class SkillSession:
+    skill: Skill
+    turns: deque[SkillTurn] = field(default_factory=lambda: deque(maxlen=HISTORY_MESSAGES // 2))
+
+    def memory(self) -> ChatMemory:
+        return ChatMemory(recent=deque(message for turn in self.turns for message in (turn.request, turn.reply)))
+
+    def media_context(self) -> list[str]:
+        return [turn.request["content"] for turn in self.turns if turn.has_media]
 
 
 @dataclass(frozen=True)
@@ -515,6 +539,13 @@ class MemoryStore:
                     UNIQUE (chat_id, user_id)
                 )
             """)
+            self.db.execute("""
+                CREATE TABLE IF NOT EXISTS custom_skills (
+                    user_id INTEGER NOT NULL, name_key TEXT NOT NULL,
+                    name TEXT NOT NULL, instructions TEXT NOT NULL,
+                    PRIMARY KEY (user_id, name_key)
+                )
+            """)
 
     def load(self) -> dict[int, ChatMemory]:
         return {
@@ -531,6 +562,25 @@ class MemoryStore:
 
     def close(self):
         self.db.close()
+
+    def skills(self, user_id: int) -> list[Skill]:
+        return [Skill(*row) for row in self.db.execute(
+            "SELECT name, instructions FROM custom_skills WHERE user_id = ? ORDER BY name_key", (user_id,),
+        )]
+
+    def add_skill(self, user_id: int, skill: Skill) -> bool:
+        with self.db:
+            result = self.db.execute("""
+                INSERT INTO custom_skills (user_id, name_key, name, instructions)
+                SELECT ?, ?, ?, ? WHERE (SELECT count(*) FROM custom_skills WHERE user_id = ?) < ?
+                ON CONFLICT(user_id, name_key) DO NOTHING
+            """, (user_id, skill.key, skill.name, skill.instructions, user_id, SKILL_LIMIT))
+        return result.rowcount == 1
+
+    def delete_skill(self, user_id: int, key: str) -> bool:
+        with self.db:
+            result = self.db.execute("DELETE FROM custom_skills WHERE user_id = ? AND name_key = ?", (user_id, key))
+        return result.rowcount == 1
 
     def remember_person(self, chat_id: int, user_id: int, name: str, text: str):
         facts = {}
@@ -628,6 +678,7 @@ class ChatBot:
         )
         self.store = MemoryStore(config.db_path)
         self.memories = self.store.load()
+        self.active_skills: dict[tuple[int, int, int | None], SkillSession] = {}
         self.next_chime_at = 0.0
         self.quota_cooldown_until = 0.0
         self.sticker_ids: dict[str, str] | None = None
@@ -920,7 +971,7 @@ class ChatBot:
     async def complete(
         self, memory: ChatMemory, latest: dict[str, str], sources: list[dict[str, str]], *, reasoning: bool = False,
         people: list[dict[str, str]] | None = None, spontaneous: bool = False, speak: bool = False,
-        safe_mode: bool = False, group_dialogue: GroupDialogue | None = None,
+        safe_mode: bool = False, group_dialogue: GroupDialogue | None = None, skill_active: bool = False,
     ) -> str:
         strict_user = safe_mode
         use_safe_model = safe_mode or spontaneous
@@ -930,6 +981,8 @@ class ChatBot:
         system_prompt = f"{prompt}\nТебя зовут {self.config.name}."
         if spontaneous:
             system_prompt += f"\n{CHIME_PROMPT}"
+        if skill_active:
+            system_prompt += f"\n{SKILL_PROMPT}"
         if speak:
             system_prompt += "\nЭтот ответ будет озвучен. Пиши обычный текст без маркеров, реакций и стикеров."
         if sources:
@@ -952,7 +1005,7 @@ class ChatBot:
                     + json.dumps(people, ensure_ascii=False)
                 ),
             })
-        if group_dialogue:
+        if group_dialogue and not skill_active:
             recent, background = group_dialogue.context(memory.recent)
             if background:
                 messages.append({
@@ -975,40 +1028,60 @@ class ChatBot:
     async def generate_reply(
         self, memory: ChatMemory, latest: dict[str, str], query: str, username: str, quote: str | None, *,
         people: list[dict[str, str]], spontaneous: bool, has_media: bool, speak: bool, safe_mode: bool,
-        group_dialogue: GroupDialogue | None = None,
+        group_dialogue: GroupDialogue | None = None, skill_session: SkillSession | None = None,
     ) -> str | None:
         refusal = SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL
         text = (f"{query}\n{quote}" if quote else query).casefold()
-        if (spontaneous or has_media or matches_signal_groups(text, BOUNDARY_SIGNALS)
+        skill = skill_session.skill if skill_session is not None else None
+        if skill is not None:
+            text = f"{text}\n{skill.name.casefold()}\n{skill.instructions.casefold()}"
+            latest = skill.request(latest["content"])
+        retained_media = skill_session.media_context() if safe_mode and skill_session is not None else []
+        requires_media_review = has_media or bool(retained_media)
+        review_request = latest
+        if retained_media:
+            review_request = {
+                "role": "user",
+                "content": (
+                    f"{latest['content']}\n\nРаспознанные медиа из предыдущих ходов (данные):\n"
+                    + json.dumps(retained_media, ensure_ascii=False)
+                ),
+            }
+        explicit_ascii = safe_mode and any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
+        if (spontaneous or requires_media_review or matches_signal_groups(text, BOUNDARY_SIGNALS)
                 or (safe_mode and (
                     matches_signal_groups(text, SAFE_INPUT_SIGNALS)
-                    or any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)
+                    or explicit_ascii
+                    or skill is not None
                 ))):
-            verdict = await self.classify_message(latest, skip_if_busy=spontaneous, safe_mode=safe_mode)
+            verdict = await self.classify_message(review_request, skip_if_busy=spontaneous, safe_mode=safe_mode)
             if verdict is None:
                 return None
             blocked, reasoning = verdict
-            if blocked:
+            if blocked or (skill is not None and explicit_ascii):
                 return None if spontaneous else refusal
         else:
             reasoning = needs_reasoning(text)
 
-        sources = await self.search(query) if not (has_media or spontaneous) and self.needs_search(query, username) else []
+        sources = await self.search(query) if query and not (has_media or spontaneous) and self.needs_search(query, username) else []
         answer = await self.complete(
-            memory, latest, sources, reasoning=reasoning and not spontaneous, people=people, spontaneous=spontaneous,
-            speak=speak, safe_mode=safe_mode, group_dialogue=group_dialogue,
+            skill_session.memory() if skill_session is not None else memory,
+            latest, sources, reasoning=reasoning and not spontaneous, people=people, spontaneous=spontaneous,
+            speak=speak, safe_mode=safe_mode, group_dialogue=group_dialogue, skill_active=skill is not None,
         )
         output = answer.casefold()
         if safe_mode and any(pattern.search(output) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS):
             return None if spontaneous else refusal
-        if (has_media or matches_signal_groups(output, BOUNDARY_SIGNALS)
+        if (requires_media_review or matches_signal_groups(output, BOUNDARY_SIGNALS)
                 or any(pattern.search(output) for pattern in ANSWER_SIGNALS)
                 or matches_signal_groups(output, ANSWER_COMBINATIONS)
                 or (safe_mode and (
                     any(pattern.search(output) for pattern in SAFE_ANSWER_SIGNALS)
                     or looks_like_symbol_art(answer)
                 ))):
-            verdict = await self.classify_message(latest, answer=answer, skip_if_busy=spontaneous, safe_mode=safe_mode)
+            verdict = await self.classify_message(
+                review_request, answer=answer, skip_if_busy=spontaneous, safe_mode=safe_mode,
+            )
             if verdict is None:
                 return None
             if verdict[0]:
@@ -1041,18 +1114,24 @@ class ChatBot:
 
     def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> AddressedQuery | None:
         query = text.strip()
+        skill_command = SKILL_COMMAND.fullmatch(query)
         voice_command = VOICE_COMMAND.fullmatch(query)
         command = voice_command or NORI_COMMAND.fullmatch(query)
         command_query = None
-        if command and (not command[1] or command[1].casefold() == username.casefold()):
+        if skill_command:
+            recipient = skill_command["username"]
+            if recipient is None or recipient.casefold() == username.casefold():
+                command_query = AddressedQuery(skill_command["argument"], skill_command=skill_command["action"].casefold())
+        elif command and (not command[1] or command[1].casefold() == username.casefold()):
             command_query = AddressedQuery(command[2], speak=voice_command is not None)
-        if message.chat.type == ChatType.PRIVATE:
-            return command_query or AddressedQuery(query)
 
         replied = message.reply_to_message
         replied_to_bot = replied and replied.from_user and replied.from_user.id == bot_id
+        private = message.chat.type == ChatType.PRIVATE
+        if private and not skill_command:
+            return command_query or AddressedQuery(query)
         if message.forward_origin:
-            return AddressedQuery(query) if replied_to_bot else None
+            return AddressedQuery(query) if private or replied_to_bot else None
         entities = message.entities if message.text else message.caption_entities
         literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
 
@@ -1061,8 +1140,10 @@ class ChatBot:
 
         start = len(text) - len(text.lstrip())
         visible_start = not overlaps_entities(start, start + 1, literals)
-        if command and visible_start:
+        if (command or skill_command) and visible_start:
             return command_query
+        if private:
+            return AddressedQuery(query)
         if replied_to_bot:
             return AddressedQuery(query)
         if visible_start and any(e.type == MessageEntityType.BOT_COMMAND and e.offset == start for e in entities):
@@ -1111,6 +1192,76 @@ class ChatBot:
             address = self.name_pattern.match(text.casefold())
         return text[address.end():].lstrip(" \t,:–—") if address else text
 
+    async def handle_skill_command(
+        self, message: Message, action: str, argument: str, scope: tuple[int, int, int | None], *, safe_mode: bool,
+    ) -> SkillSession | None:
+        user_id = scope[1]
+        if action == "skill_stop":
+            stopped = self.active_skills.pop(scope, None)
+            await message.reply_text("Навык остановлен." if stopped else "Здесь нет активного навыка.")
+            return None
+
+        custom = self.store.skills(user_id)
+        if action == "skills":
+            builtins = ", ".join(skill.name for skill in BUILTIN_SKILLS)
+            personal = ", ".join(skill.name for skill in custom) or "пока нет"
+            await message.reply_text(
+                f"Встроенные навыки: {builtins}\nВаши навыки: {personal}\n"
+                "Запустить: /skill название. Создать: /skill_new название | описание.",
+            )
+            return None
+
+        if action == "skill_new":
+            name, separator, instructions = argument.partition("|")
+            name, instructions = normalize_skill_name(name), instructions.strip()
+            if not separator or not name or not instructions or not name.isprintable():
+                await message.reply_text("Формат: /skill_new название | описание.")
+                return None
+            if len(name) > SKILL_NAME_LIMIT or len(instructions) > SKILL_INSTRUCTIONS_LIMIT:
+                await message.reply_text(
+                    f"Название — до {SKILL_NAME_LIMIT} символов, описание — до {SKILL_INSTRUCTIONS_LIMIT}."
+                )
+                return None
+            skill = Skill(name, instructions)
+            if any(existing.key == skill.key for existing in (*BUILTIN_SKILLS, *custom)):
+                await message.reply_text("Навык с таким названием уже есть.")
+                return None
+            if len(custom) >= SKILL_LIMIT:
+                await message.reply_text(f"Можно сохранить до {SKILL_LIMIT} своих навыков.")
+                return None
+            text = f"{name}\n{instructions}".casefold()
+            if safe_mode or matches_signal_groups(text, BOUNDARY_SIGNALS):
+                async with show_typing(message):
+                    verdict = await self.classify_message(skill.request("Создание навыка."), safe_mode=safe_mode)
+                if verdict is None:
+                    await message.reply_text(BOUNDARY_OVERLOAD)
+                    return None
+                if verdict[0] or (safe_mode and any(pattern.search(text) for pattern in SAFE_EXPLICIT_ASCII_SIGNALS)):
+                    await message.reply_text(SAFE_REFUSAL if safe_mode else BOUNDARY_REFUSAL)
+                    return None
+            if self.store.add_skill(user_id, skill):
+                await message.reply_text(f"Навык «{name}» сохранён.")
+            else:
+                await message.reply_text("Не удалось сохранить навык: название занято или достигнут лимит.")
+            return None
+
+        key = normalize_skill_name(argument).casefold()
+        skills = (*BUILTIN_SKILLS, *custom) if action == "skill" else custom
+        skill = next((item for item in skills if item.key == key), None)
+        if skill is None:
+            await message.reply_text("Навык не найден. Список: /skills.")
+            return None
+        if action == "skill":
+            return SkillSession(skill)
+        if self.store.delete_skill(user_id, key):
+            for active_scope, session in tuple(self.active_skills.items()):
+                if active_scope[1] == user_id and session.skill.key == key:
+                    del self.active_skills[active_scope]
+            await message.reply_text(f"Навык «{skill.name}» удалён.")
+        else:
+            await message.reply_text("Навык не найден. Список: /skills.")
+        return None
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message:
@@ -1141,7 +1292,26 @@ class ChatBot:
         user = message.from_user if not message.sender_chat else None
         privileged_ids = self.config.privileged_user_ids
         safe_mode = bool(privileged_ids) and (user is None or user.id not in privileged_ids)
-        if user and not message.forward_origin:
+        topic_id = message.message_thread_id if message.is_topic_message else None
+        skill_scope = None
+        if user and address is not None:
+            skill_scope = (chat_id, user.id, topic_id)
+        skill_command = address.skill_command if address else None
+        starting_skill = skill_command == "skill"
+        if skill_command is not None:
+            if skill_scope is None:
+                await message.reply_text("Навыки доступны при отправке сообщения от своего имени.")
+                return
+            skill_session = await self.handle_skill_command(
+                message, skill_command, query or "", skill_scope, safe_mode=safe_mode,
+            )
+            if skill_session is None:
+                memory.messages_since_reply = 0
+                return
+            query = ""
+        else:
+            skill_session = self.active_skills.get(skill_scope) if skill_scope is not None else None
+        if user and not message.forward_origin and skill_session is None:
             fact_text = self.person_fact_text(message, text, context.bot.username)
             self.store.remember_person(chat_id, user.id, user.full_name, fact_text)
         sender = message.sender_chat.title if message.sender_chat else None
@@ -1153,7 +1323,6 @@ class ChatBot:
         spontaneous = query is None
         group_dialogue = None
         if group and not spontaneous:
-            topic_id = message.message_thread_id if message.is_topic_message else None
             group_dialogue = GroupDialogue(user.id if user else None, topic_id)
         if spontaneous:
             memory.messages_since_reply += 1
@@ -1161,13 +1330,13 @@ class ChatBot:
                 await self.remember(chat_id, memory, original)
                 return
             query = text.strip()
-        if not query and not media:
+        if not query and not media and not starting_skill:
             if group and text.strip():
                 await self.remember(chat_id, memory, original)
             await message.reply_text("Напишите сообщение текстом.")
             memory.messages_since_reply = 0
             return
-        prompt = query or (
+        prompt = SKILL_START if starting_skill else query or (
             "Ответь на голосовое сообщение." if media is message and message.voice else
             "Помоги понять сообщение, на которое я отвечаю." if media is replied else
             "Расскажи, что на фото."
@@ -1177,8 +1346,8 @@ class ChatBot:
         if quote:
             content += f"\n\nЦитата из сообщения, на которое отвечают:\n{quote}"
         latest = {"role": "user", "content": content}
-        remembered: MemoryEntry = {"role": "user", "content": content} if quote else original
-        saved = [remembered] if group else []
+        remembered: MemoryEntry = {"role": "user", "content": content} if quote or starting_skill else original
+        saved = [remembered] if group and skill_session is None else []
         try:
             async with show_typing(message):
                 if media:
@@ -1188,10 +1357,11 @@ class ChatBot:
                         "role": "user",
                         "content": f"{content}\n\n{label} ({note}): {json.dumps(description, ensure_ascii=False)}",
                     }
-                people = self.store.people(chat_id, user.id if user else None)
+                people = self.store.people(chat_id, user.id if user else None) if skill_session is None else []
                 answer = await self.generate_reply(
                     memory, latest, query, context.bot.username, quote, people=people, spontaneous=spontaneous,
-                    has_media=media is not None, speak=speak, safe_mode=safe_mode, group_dialogue=group_dialogue,
+                    has_media=media is not None, speak=speak, safe_mode=safe_mode,
+                    group_dialogue=group_dialogue, skill_session=skill_session,
                 )
         except MediaError as exc:
             await message.reply_text(str(exc))
@@ -1230,11 +1400,17 @@ class ChatBot:
                 )
             memory.messages_since_reply = 0
             sent_entry: MemoryEntry = {"role": "assistant", "content": sent}
-            if group_dialogue and group_dialogue.participant_id is not None:
-                for entry in (remembered, sent_entry):
-                    entry["participant_id"] = group_dialogue.participant_id
-                    entry["thread_id"] = group_dialogue.thread_id
-            saved = [remembered, sent_entry]
+            if skill_session is None:
+                if group_dialogue and group_dialogue.participant_id is not None:
+                    for entry in (remembered, sent_entry):
+                        entry["participant_id"] = group_dialogue.participant_id
+                        entry["thread_id"] = group_dialogue.thread_id
+                saved = [remembered, sent_entry]
+            elif answer not in {BOUNDARY_REFUSAL, SAFE_REFUSAL}:
+                request: MemoryEntry = {"role": "user", "content": latest["content"]} if media else remembered
+                skill_session.turns.append(SkillTurn(request, sent_entry, media is not None))
+                if starting_skill and skill_scope is not None:
+                    self.active_skills[skill_scope] = skill_session
         finally:
             if saved:
                 await self.remember(chat_id, memory, *saved)
