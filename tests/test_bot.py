@@ -2,6 +2,7 @@ import asyncio
 import json
 import re
 import sqlite3
+from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -16,7 +17,7 @@ from bot import (
     DEFAULT_BOT_NAME, DEFAULT_MODEL, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
-    ChatBot, ChatMemory, Config, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
+    ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
 )
 from nori_media import VISION_MODEL
@@ -738,6 +739,41 @@ def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
         privileged_user_ids=frozenset({789}),
     ) == [(456, "Ответ Groq.")]
     assert calls == ["api.groq.com"]
+
+
+@pytest.mark.parametrize("group", [False, True])
+def test_groq_reply_limits_old_context_without_changing_stored_history(tmp_path, group):
+    entries = [{"role": "user", "content": f"История {i}:" + " hello" * 90} for i in range(100)]
+    latest = {"role": "user", "content": "Скажи привет."}
+    calls = []
+
+    def api(request):
+        prompt = json.loads(request.content)["messages"]
+        assert prompt[-1] == latest
+        history = group_background(prompt[1]) if group else prompt[1:-1]
+        calls.append(history)
+        return completion("Привет!")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            memory = ChatMemory(recent=deque(entries))
+            group_dialogue = GroupDialogue(456, None) if group else None
+            try:
+                for strict in (False, True):
+                    assert await bot.complete(
+                        memory, latest, [], safe_mode=strict, group_dialogue=group_dialogue,
+                    ) == "Привет!"
+                assert list(memory.recent) == entries
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+    privileged, strict = calls
+    assert privileged == entries
+    assert 0 < len(strict) < len(entries)
+    assert strict == entries[-len(strict):]
 
 
 @pytest.mark.parametrize(("privileged_ids", "input_prompt", "output_prompt", "refusal"), [
