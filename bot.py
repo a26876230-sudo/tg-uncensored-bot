@@ -38,12 +38,14 @@ DEFAULT_APISFREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
+FREEPI_BASE_URL = "https://api.freepi.ai/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
 DEFAULT_APISFREELLM_MODEL = "free-ai"
 DEFAULT_APISFREELLM_API_KEY = "free"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
 DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
+DEFAULT_FREEPI_MODEL = "deepseek-v4.1-flash"
 DEFAULT_PRIVILEGED_USER_IDS = frozenset({7569434679, 1769759296})
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
@@ -98,6 +100,9 @@ APISFREELLM_PACING_LOCK = asyncio.Lock()
 APISFREELLM_MIN_INTERVAL = 1.0
 APISFREELLM_TIMEOUT = 10
 _apisfreellm_next_request_at = 0.0
+FREEPI_SLOTS = asyncio.Semaphore(1)
+FREEPI_TIMEOUT = 10
+FREEPI_REASONING_TOKENS = 512
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -374,6 +379,8 @@ class Config:
     apisfreellm_key: str = field(default=DEFAULT_APISFREELLM_API_KEY, repr=False)
     apisfreellm_base_url: str = DEFAULT_APISFREELLM_BASE_URL
     apisfreellm_model: str = DEFAULT_APISFREELLM_MODEL
+    freepi_token: str = field(default="", repr=False)
+    freepi_model: str = DEFAULT_FREEPI_MODEL
 
     @classmethod
     def from_env(cls):
@@ -418,6 +425,8 @@ class Config:
             apisfreellm_key=os.environ.get("APISFREELLM_API_KEY", "").strip() or DEFAULT_APISFREELLM_API_KEY,
             apisfreellm_base_url=os.environ.get("APISFREELLM_BASE_URL", "").strip() or DEFAULT_APISFREELLM_BASE_URL,
             apisfreellm_model=os.environ.get("APISFREELLM_MODEL", "").strip() or DEFAULT_APISFREELLM_MODEL,
+            freepi_token=os.environ.get("FREEPI_TOKEN", "").strip(),
+            freepi_model=os.environ.get("FREEPI_MODEL", "").strip() or DEFAULT_FREEPI_MODEL,
         )
 
 
@@ -740,6 +749,7 @@ class ChatBot:
         else:
             provider_available = (
                 (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
+                or (self.config.freepi_token and not FREEPI_SLOTS.locked())
                 or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
                 or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
             )
@@ -905,6 +915,28 @@ class ChatBot:
                 LOG.info("Ответ модели: apisfreellm")
                 return answer
 
+        if self.config.freepi_token and not (skip_if_busy and FREEPI_SLOTS.locked()):
+            timeout = FREEPI_TIMEOUT if request_timeout is None else min(FREEPI_TIMEOUT, request_timeout)
+            freepi_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            if "max_tokens" in freepi_options:
+                freepi_options["max_tokens"] += FREEPI_REASONING_TOKENS
+            try:
+                async with FREEPI_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{FREEPI_BASE_URL}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.freepi_token}"},
+                        json={"model": self.config.freepi_model, "messages": messages, **freepi_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("freepi: %s", failure)
+            else:
+                LOG.info("Ответ модели: freepi")
+                return answer
+
         uncensoredlabs_skipped = bool(
             self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
         )
@@ -936,7 +968,7 @@ class ChatBot:
                     return answer
 
         unleashed_on_cooldown = (
-            skip_if_busy and (self.config.apisfreellm_enabled or self.config.uncensoredlabs_key)
+            skip_if_busy and (self.config.apisfreellm_enabled or self.config.freepi_token or self.config.uncensoredlabs_key)
             and time.monotonic() < self.quota_cooldown_until
         )
         if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:

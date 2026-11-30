@@ -14,7 +14,7 @@ from telegram.request import HTTPXRequest
 from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
-    DEFAULT_BOT_NAME, DEFAULT_MODEL, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
+    DEFAULT_BOT_NAME, DEFAULT_MODEL, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
@@ -108,7 +108,7 @@ def dispatch(monkeypatch, tmp_path):
         on_typing=None, boundary_api=None, groq_key=None, on_download=None,
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
-        kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None,
+        kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -127,7 +127,8 @@ def dispatch(monkeypatch, tmp_path):
                 tmp_path / "chat.sqlite3", groq_key=key, sticker_set=sticker_set,
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
-                kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, **(kaminet_models or {}),
+                kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
+                **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -139,7 +140,7 @@ def dispatch(monkeypatch, tmp_path):
             async def route(request):
                 if request.url.host in {
                     httpx.URL(config.apisfreellm_base_url).host,
-                    "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz",
+                    "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz", "api.freepi.ai",
                 } or (request.url.host == "api.groq.com" and request.url.path.endswith("/chat/completions")):
                     first = json.loads(request.content)["messages"][0]["content"]
                     if isinstance(first, str) and first in {
@@ -833,6 +834,74 @@ def test_apisfreellm_chime_in_when_other_providers_are_unavailable(dispatch, mon
 
     assert dispatch(api, messages, apisfreellm_enabled=True, boundary_api=api) == [(-1, "Хорошее кино!")]
     assert stages == ["input", "reply"]
+
+
+@pytest.mark.parametrize("failure", [409, 429, 503, "timeout", "empty"])
+def test_freepi_is_free_fallback_between_apisfreellm_and_paid_providers(dispatch, failure):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.apisfreellm.com":
+            return httpx.Response(503)
+        if host == "api.freepi.ai":
+            assert str(request.url) == "https://api.freepi.ai/v1/chat/completions"
+            assert request.headers["authorization"] == "Bearer fp-jwt"
+            body = json.loads(request.content)
+            assert body["model"] == "deepseek-v4.1-flash"
+            assert "reasoning_effort" not in body
+            assert body["max_tokens"] > FREEPI_REASONING_TOKENS
+            if failure == "timeout":
+                raise httpx.ReadTimeout("timeout", request=request)
+            if failure == "empty":
+                return completion(None)
+            return httpx.Response(failure)
+        return completion("Ответ UncensoredLabs.")
+
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
+        kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
+    ) == [(456, "Ответ UncensoredLabs.")]
+    assert calls == ["api.apisfreellm.com", "api.freepi.ai", "uncensoredlabs.dev"]
+
+
+def test_freepi_answers_before_paid_providers(dispatch):
+    calls = []
+
+    def boundary(request):
+        if request.url.host == "api.apisfreellm.com":
+            return httpx.Response(403)
+        assert request.url.host == "api.freepi.ai"
+        assert json.loads(request.content)["max_tokens"] == 8 + FREEPI_REASONING_TOKENS
+        return completion("0")
+
+    def api(request):
+        calls.append(request.url.host)
+        if request.url.host == "api.apisfreellm.com":
+            return httpx.Response(403)
+        return completion("Ответ freepi.")
+
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
+        privileged_user_ids=frozenset({456}), boundary_api=boundary,
+    ) == [(456, "Ответ freepi.")]
+    assert calls == ["api.apisfreellm.com", "api.freepi.ai"]
+
+
+def test_freepi_is_read_from_env(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:bridge")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("FREEPI_TOKEN", raising=False)
+    monkeypatch.delenv("FREEPI_MODEL", raising=False)
+    config = Config.from_env()
+    assert (config.freepi_token, config.freepi_model) == ("", "deepseek-v4.1-flash")
+    monkeypatch.setenv("FREEPI_TOKEN", " fp-jwt ")
+    monkeypatch.setenv("FREEPI_MODEL", "glm-5.3-flash")
+    config = Config.from_env()
+    assert (config.freepi_token, config.freepi_model) == ("fp-jwt", "glm-5.3-flash")
+    assert "fp-jwt" not in repr(config)
 
 
 @pytest.mark.parametrize("setting", ["0", " FALSE ", "no", "off", " "])
