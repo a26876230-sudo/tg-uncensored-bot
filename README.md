@@ -50,15 +50,16 @@ docker logs -f telegram-bridge
 - `CHAT_BOT_DB` — путь к SQLite-файлу с памятью (по умолчанию `.nori/chat-memory.sqlite3` в рабочем каталоге).
 - `CHAT_BOT_STICKER_SET` — короткое имя обычного Telegram-стикерпака (по умолчанию [Pusheen](https://t.me/addstickers/Pusheen)). Пустое значение отключает стикеры. Подходящие стикеры подбираются по их эмодзи.
 - `GROQ_API_KEY` — существующий ключ Groq для распознавания медиа и текстовых запросов в строгом режиме (`openai/gpt-oss-120b`).
-- `APISFREELLM_ENABLED` — основной текстовый провайдер [apisfreellm](https://apisfreellm.com/) вне строгого режима включён по умолчанию; `0`, `false`, `no`, `off` или пустое значение отключают его.
+- `SANDBASE_API_KEY` — необязательный ключ [SandBase](https://www.sandbase.ai/models/deepseek/deepseek-v4.1-flash-free). Если задан, SandBase с моделью `deepseek/deepseek-v4.1-flash:free` используется первым вне строгого режима. Без ключа шаг пропускается.
+- `APISFREELLM_ENABLED` — бесплатный резерв [apisfreellm](https://apisfreellm.com/) после SandBase вне строгого режима включён по умолчанию; `0`, `false`, `no`, `off` или пустое значение отключают его.
 - `APISFREELLM_BASE_URL` — базовый URL OpenAI-совместимого API (по умолчанию `https://api.apisfreellm.com/v1`).
 - `APISFREELLM_MODEL` — идентификатор модели (по умолчанию `free-ai`). При переопределении используйте стандартную, не abliterated модель.
 - `APISFREELLM_API_KEY` — необязательное значение для заголовка Bearer (по умолчанию `free`); настоящий ключ apisfreellm не нужен.
 - `FREEPI_TOKEN` — необязательный JWT [freepi.ai](https://freepi.ai) (вход через GitHub device flow, действует 90 дней); бесплатный резерв сразу после apisfreellm, до платных провайдеров. Без токена шаг пропускается.
 - `FREEPI_MODEL` — модель freepi (по умолчанию `deepseek-v4.1-flash`, безлимитная; `glm-5.3-flash` тоже безлимитна). Используйте стандартную, не abliterated модель.
-- `UNLEASHED_API_KEY` — обязательный ключ UnleashedAPI (резерв после apisfreellm, freepi и UncensoredLabs).
+- `UNLEASHED_API_KEY` — обязательный ключ UnleashedAPI (резерв после SandBase, apisfreellm, freepi и UncensoredLabs).
 - `UNLEASHED_MODEL` — необязательный идентификатор модели UnleashedAPI (по умолчанию `deepseek-v4.1-flash-abliterated`).
-- `UNCENSOREDLABS_API_KEY` — необязательный ключ [UncensoredLabs](https://uncensoredlabs.dev), резерва после apisfreellm и freepi. Использует платный баланс за токены.
+- `UNCENSOREDLABS_API_KEY` — необязательный ключ [UncensoredLabs](https://uncensoredlabs.dev), резерва после SandBase, apisfreellm и freepi. Использует платный баланс за токены.
 - `UNCENSOREDLABS_MODEL` — отдельный идентификатор модели UncensoredLabs (по умолчанию `deepseek-v4.1-flash-abliterated-fast`).
 - `UNCENSOREDLABS_SAFE_MODEL` — стандартная, не abliterated модель UncensoredLabs (по умолчанию `deepseek-v4.1-flash-fast`).
 - `KAMINET_API_KEY` — необязательный ключ [kaminet](https://ai.kaminet.xyz/v1) для последней попытки после сбоя предыдущих провайдеров.
@@ -69,7 +70,7 @@ docker logs -f telegram-bridge
 
 Команда `python -u run.py` остаётся прежней. Если токен задан, а ключа UnleashedAPI ещё нет, чат-бот запишет предупреждение и завершится без перезапуска; мост продолжит работать. Для отдельного локального запуска можно задать переменные в `.env`, установить зависимости из `requirements.txt` и выполнить `python bot.py`.
 
-Вне строгого режима текстовые запросы, включая проверки и пересказ, сначала идут в apisfreellm. При ошибке Нори пробует freepi (если задан `FREEPI_TOKEN`), UncensoredLabs, затем UnleashedAPI. Запросы к apisfreellm, freepi и UncensoredLabs не повторяются у того же провайдера. Нори допускает до двух одновременных текстовых запросов к каждому провайдеру на процесс и выдерживает не менее секунды между отправками в apisfreellm. К freepi идёт не больше одного запроса за раз: аккаунт freepi ограничивает параллельные запросы (HTTP 409/429), и при отказе Нори сразу переходит к следующему провайдеру. Лимиты apisfreellm на IP — 1 запрос в секунду, 2 параллельных и 10 000 запросов в сутки; при HTTP 429 или 503 Нори сразу переходит к резерву. Сообщения, расшифровки, сведения из памяти и результаты поиска могут передаваться провайдеру выбранного режима.
+Вне строгого режима текстовые запросы, включая проверки и пересказ, сначала идут в SandBase (если задан `SANDBASE_API_KEY`). При ошибке Нори пробует apisfreellm, freepi (если задан `FREEPI_TOKEN`), UncensoredLabs, затем UnleashedAPI. Запросы к SandBase, apisfreellm, freepi и UncensoredLabs не повторяются у того же провайдера. Нори допускает до двух одновременных текстовых запросов к каждому провайдеру на процесс и выдерживает не менее секунды между отправками в apisfreellm. К freepi идёт не больше одного запроса за раз: аккаунт freepi ограничивает параллельные запросы (HTTP 409/429), и при отказе Нори сразу переходит к следующему провайдеру. Лимиты apisfreellm на IP — 1 запрос в секунду, 2 параллельных и 10 000 запросов в сутки; при HTTP 429 или 503 Нори сразу переходит к резерву. Сообщения, расшифровки, сведения из памяти и результаты поиска могут передаваться провайдеру выбранного режима.
 
 Если задан `KAMINET_API_KEY`, для запросов, которым разрешён резерв, после ошибки UnleashedAPI (включая исчерпание его повторов) тот же текстовый запрос может быть отправлен в kaminet один раз. Без ключа поведение не меняется. Для ответов kaminet действуют те же проверки; распознавание фото и голоса по-прежнему выполняет Groq. Включая kaminet, учитывайте, что ему тоже могут передаваться сообщения, расшифровки, память и результаты поиска.
 

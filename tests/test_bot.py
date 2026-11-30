@@ -15,7 +15,7 @@ from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
     DEFAULT_BOT_NAME, DEFAULT_MODEL, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
-    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
+    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL, SANDBASE_REASONING_TOKENS,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
@@ -109,6 +109,7 @@ def dispatch(monkeypatch, tmp_path):
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
         kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
+        sandbase_key="",
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -128,6 +129,7 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
                 kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
+                sandbase_key=sandbase_key,
                 **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
@@ -141,6 +143,7 @@ def dispatch(monkeypatch, tmp_path):
                 if request.url.host in {
                     httpx.URL(config.apisfreellm_base_url).host,
                     "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz", "api.freepi.ai",
+                    "api.sandbase.ai",
                 } or (request.url.host == "api.groq.com" and request.url.path.endswith("/chat/completions")):
                     first = json.loads(request.content)["messages"][0]["content"]
                     if isinstance(first, str) and first in {
@@ -738,6 +741,7 @@ def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
     assert dispatch(
         api, [make_message("привет")], apisfreellm_enabled=True, primary_key="ul-fake", kaminet_key="ka-fake",
         privileged_user_ids=frozenset({789}),
+        sandbase_key="sb-fake",
     ) == [(456, "Ответ Groq.")]
     assert calls == ["api.groq.com"]
 
@@ -902,6 +906,102 @@ def test_freepi_is_read_from_env(monkeypatch):
     config = Config.from_env()
     assert (config.freepi_token, config.freepi_model) == ("fp-jwt", "glm-5.3-flash")
     assert "fp-jwt" not in repr(config)
+
+
+@pytest.mark.parametrize("failure", [None, 429, 503, "timeout", "empty"])
+def test_sandbase_failure_or_missing_key_preserves_fallback_order(dispatch, failure):
+    calls = []
+
+    def api(request):
+        host = request.url.host
+        calls.append(host)
+        if host == "api.sandbase.ai":
+            if failure == "timeout":
+                raise httpx.ReadTimeout("timeout", request=request)
+            if failure == "empty":
+                return completion(None)
+            return httpx.Response(failure)
+        if host == "ai.kaminet.xyz":
+            return completion("Запасной ответ.")
+        return httpx.Response(503)
+
+    assert dispatch(
+        api, [make_message("привет")], sandbase_key="sb-fake" if failure is not None else "",
+        apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
+        kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
+    ) == [(456, "Запасной ответ.")]
+    assert calls == (["api.sandbase.ai"] if failure is not None else []) + [
+        "api.apisfreellm.com", "api.freepi.ai", "uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz",
+    ]
+
+
+@pytest.mark.parametrize("blocked_at", [None, BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT])
+def test_sandbase_is_primary_for_boundaries_and_replies(dispatch, blocked_at):
+    calls = []
+    blocked_text = "секс несовершеннолетних"
+
+    def api(request):
+        assert str(request.url) == "https://api.sandbase.ai/v1/chat/completions"
+        assert request.headers["authorization"] == "Bearer sb-fake"
+        body = json.loads(request.content)
+        assert body["model"] == "deepseek/deepseek-v4.1-flash:free"
+        assert "reasoning_effort" not in body
+        prompt = body["messages"][0]["content"]
+        if prompt in {BOUNDARY_PROMPT, ANSWER_BOUNDARY_PROMPT}:
+            assert body["max_tokens"] == 8 + SANDBASE_REASONING_TOKENS
+            calls.append(prompt)
+            return completion("2" if blocked_at == prompt else "0")
+        assert body["max_tokens"] == 1200 + SANDBASE_REASONING_TOKENS
+        calls.append("reply")
+        return completion(blocked_text if blocked_at == ANSWER_BOUNDARY_PROMPT else "Ответ SandBase.")
+
+    assert dispatch(
+        api, [make_message(blocked_text if blocked_at == BOUNDARY_PROMPT else "привет")], sandbase_key="sb-fake",
+        apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
+        privileged_user_ids=frozenset({456}), boundary_api=api,
+    ) == [(456, BOUNDARY_REFUSAL if blocked_at else "Ответ SandBase.")]
+    assert calls == {
+        None: ["reply"],
+        BOUNDARY_PROMPT: [BOUNDARY_PROMPT],
+        ANSWER_BOUNDARY_PROMPT: ["reply", ANSWER_BOUNDARY_PROMPT],
+    }[blocked_at]
+
+
+@pytest.mark.parametrize("busy", [False, True])
+def test_sandbase_chime_in_uses_available_provider(dispatch, monkeypatch, busy):
+    monkeypatch.setattr("bot.random.random", lambda: 0)
+    monkeypatch.setattr("bot.UNLEASHED_SLOTS", asyncio.Semaphore(0))
+    monkeypatch.setattr("bot.SANDBASE_SLOTS", asyncio.Semaphore(0 if busy else 2))
+    messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
+    messages.append(make_message(CHIME_TEXT, -1, "group"))
+    stages = []
+
+    def api(request):
+        assert request.url.host == ("api.apisfreellm.com" if busy else "api.sandbase.ai")
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        if prompt == BOUNDARY_PROMPT:
+            stages.append("input")
+            return completion("0")
+        assert CHIME_PROMPT in prompt
+        stages.append("reply")
+        return completion("Хорошее кино!")
+
+    assert dispatch(
+        api, messages, apisfreellm_enabled=busy, sandbase_key="sb-fake", boundary_api=api,
+    ) == [(-1, "Хорошее кино!")]
+    assert stages == ["input", "reply"]
+
+
+def test_sandbase_key_is_read_from_env_and_hidden_from_repr(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "123:bridge")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("SANDBASE_API_KEY", raising=False)
+    assert Config.from_env().sandbase_key == ""
+    monkeypatch.setenv("SANDBASE_API_KEY", " sb-fake ")
+    config = Config.from_env()
+    assert config.sandbase_key == "sb-fake"
+    assert "sb-fake" not in repr(config)
 
 
 @pytest.mark.parametrize("setting", ["0", " FALSE ", "no", "off", " "])

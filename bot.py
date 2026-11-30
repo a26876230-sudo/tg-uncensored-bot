@@ -39,6 +39,7 @@ UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 FREEPI_BASE_URL = "https://api.freepi.ai/v1/"
+SANDBASE_BASE_URL = "https://api.sandbase.ai/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
 DEFAULT_APISFREELLM_MODEL = "free-ai"
 DEFAULT_APISFREELLM_API_KEY = "free"
@@ -46,6 +47,7 @@ DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
 DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
 DEFAULT_FREEPI_MODEL = "deepseek-v4.1-flash"
+SANDBASE_MODEL = "deepseek/deepseek-v4.1-flash:free"
 DEFAULT_PRIVILEGED_USER_IDS = frozenset({7569434679, 1769759296})
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
@@ -103,6 +105,9 @@ _apisfreellm_next_request_at = 0.0
 FREEPI_SLOTS = asyncio.Semaphore(1)
 FREEPI_TIMEOUT = 10
 FREEPI_REASONING_TOKENS = 512
+SANDBASE_SLOTS = asyncio.Semaphore(2)
+SANDBASE_TIMEOUT = 10
+SANDBASE_REASONING_TOKENS = 512
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -381,6 +386,7 @@ class Config:
     apisfreellm_model: str = DEFAULT_APISFREELLM_MODEL
     freepi_token: str = field(default="", repr=False)
     freepi_model: str = DEFAULT_FREEPI_MODEL
+    sandbase_key: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls):
@@ -427,6 +433,7 @@ class Config:
             apisfreellm_model=os.environ.get("APISFREELLM_MODEL", "").strip() or DEFAULT_APISFREELLM_MODEL,
             freepi_token=os.environ.get("FREEPI_TOKEN", "").strip(),
             freepi_model=os.environ.get("FREEPI_MODEL", "").strip() or DEFAULT_FREEPI_MODEL,
+            sandbase_key=os.environ.get("SANDBASE_API_KEY", "").strip(),
         )
 
 
@@ -748,7 +755,8 @@ class ChatBot:
             provider_available = bool(self.config.groq_key) and not GROQ_SLOTS.locked()
         else:
             provider_available = (
-                (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
+                (self.config.sandbase_key and not SANDBASE_SLOTS.locked())
+                or (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
                 or (self.config.freepi_token and not FREEPI_SLOTS.locked())
                 or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
                 or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
@@ -892,6 +900,28 @@ class ChatBot:
             LOG.info("Ответ модели: Groq (%s)", GROQ_TEXT_MODEL)
             return answer
 
+        if self.config.sandbase_key and not (skip_if_busy and SANDBASE_SLOTS.locked()):
+            timeout = SANDBASE_TIMEOUT if request_timeout is None else min(SANDBASE_TIMEOUT, request_timeout)
+            sandbase_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            if "max_tokens" in sandbase_options:
+                sandbase_options["max_tokens"] += SANDBASE_REASONING_TOKENS
+            try:
+                async with SANDBASE_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{SANDBASE_BASE_URL}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.sandbase_key}"},
+                        json={"model": SANDBASE_MODEL, "messages": messages, **sandbase_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("SandBase: %s", failure)
+            else:
+                LOG.info("Ответ модели: SandBase")
+                return answer
+
         apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
         if self.config.apisfreellm_enabled and not apisfreellm_skipped:
             timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
@@ -968,7 +998,10 @@ class ChatBot:
                     return answer
 
         unleashed_on_cooldown = (
-            skip_if_busy and (self.config.apisfreellm_enabled or self.config.freepi_token or self.config.uncensoredlabs_key)
+            skip_if_busy and (
+                self.config.sandbase_key or self.config.apisfreellm_enabled
+                or self.config.freepi_token or self.config.uncensoredlabs_key
+            )
             and time.monotonic() < self.quota_cooldown_until
         )
         if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:
