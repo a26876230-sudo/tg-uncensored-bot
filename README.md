@@ -40,6 +40,30 @@ docker logs -f telegram-bridge
 
 Команда запуска на хостинге: `python -u run.py`. Без `CHAT_BOT_TOKEN` запускается только мост. Если токен задан в окружении, в том же приложении запускается и чат-бот: при сбое каждый процесс перезапускается независимо. Оба получают сообщения через long polling: входящий порт открывать не нужно. Запускайте только один экземпляр на токен.
 
+### Входящие вебхуки вместо long polling
+
+На хостинге с HTTPS-сайтом, но без фоновых служб, можно запустить оба бота как
+один ASGI-сайт. Создайте приватный `.env` с конфигом **обоих** ботов и добавьте
+два разных случайных секрета: `NORI_TELEGRAM_WEBHOOK_SECRET` и
+`BRIDGE_TELEGRAM_WEBHOOK_SECRET`. Это входящие секреты Telegram, не
+`DEVIN_WEBHOOK_SECRET`. Задайте `CHAT_BOT_DB` на постоянном диске вне
+публичных файлов сайта.
+
+```bash
+.venv/bin/pip install -r requirements.txt 'uvicorn==0.38.0'
+.venv/bin/python -m uvicorn webhooks:create_application --factory --workers 1 --host "$HOST" --port "$PORT"
+```
+
+Для [alwaysdata User program](https://help.alwaysdata.com/en/docs/web-hosting/sites/http-servers/user-program/)
+подставьте в команду адрес и порт из панели сайта, а рабочей папкой укажите корень
+репозитория. Сначала проверьте `GET /healthz` через HTTPS. Остановите прежние
+поллеры до переключения. Через Telegram Bot API `setWebhook` укажите для
+токенов Нори и моста адреса `/telegram/nori` и `/telegram/bridge` на HTTPS-домене
+сайта, соответствующий `secret_token`, `allowed_updates=["message"]` и
+`drop_pending_updates=false`. Само приложение не регистрирует вебхуки и не
+запускает polling. Для возврата к polling сначала вызовите `deleteWebhook`
+на обоих токенах, сохраняя очередь.
+
 ## Чат-бот Нори
 
 Чтобы включить чат-бота в существующем приложении `tg-bridge` на Altare, создайте **другого** бота через [@BotFather](https://t.me/BotFather) и добавьте в окружение приложения:
