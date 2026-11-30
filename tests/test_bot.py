@@ -2192,7 +2192,7 @@ def test_full_history_is_summarized_before_expiring_old_entries(tmp_path, monkey
             payload = json.loads(request.content)["messages"]
             assert payload[0]["content"] == SUMMARY_PROMPT
             summaries.append(json.loads(payload[1]["content"])["messages"])
-            assert list(bot.store.load()[-1].recent) == entries[:4]
+            assert list(bot.store.load()[-1].recent) == entries
             return httpx.Response(503) if summary_fails else completion("пересказ")
 
         config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
@@ -2205,6 +2205,47 @@ def test_full_history_is_summarized_before_expiring_old_entries(tmp_path, monkey
                 assert summaries == [entries[:3]]
                 assert list(memory.recent) == (entries[1:] if summary_fails else entries[3:])
                 assert memory.summary == ("" if summary_fails else "пересказ")
+                assert bot.store.load()[-1] == memory
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+
+
+def test_interrupted_summary_preserves_new_turn_after_restart(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
+    old_entries = [{"role": "user", "content": f"запись {i}"} for i in range(4)]
+    turn = [{"role": "user", "content": "Новый вопрос"}, {"role": "assistant", "content": "Отправленный ответ"}]
+    attempts = []
+
+    async def api(request):
+        payload = json.loads(request.content)["messages"]
+        assert payload[0]["content"] == SUMMARY_PROMPT
+        attempts.append(json.loads(payload[1]["content"])["messages"])
+        if len(attempts) == 1:
+            raise asyncio.CancelledError
+        return completion("пересказ")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque(old_entries))
+                bot.store.save(-1, memory)
+                with pytest.raises(asyncio.CancelledError):
+                    await bot.remember(-1, memory, *turn, safe_mode=True)
+            finally:
+                bot.store.close()
+
+            bot = ChatBot(config, http)
+            try:
+                memory = bot.memories[-1]
+                assert list(memory.recent) == [*old_entries, *turn]
+                await bot.remember(-1, memory, safe_mode=True)
+                assert attempts == [old_entries, old_entries]
+                assert list(memory.recent) == turn
+                assert memory.summary == "пересказ"
                 assert bot.store.load()[-1] == memory
             finally:
                 bot.store.close()

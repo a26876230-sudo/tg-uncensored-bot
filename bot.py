@@ -1196,12 +1196,13 @@ class ChatBot:
         updated = ChatMemory(recent, memory.summary)
         overflow = max(0, len(recent) - HISTORY_MESSAGES)
         expires = max(0, len(recent) - 2 * HISTORY_MESSAGES)
-        if not expires:
+        can_summarize = overflow > 0 and (not safe_mode or bool(self.config.groq_key))
+        if not expires or can_summarize:
             self.store.save(chat_id, updated)
             memory.recent = recent
 
         summarized = 0
-        if overflow and (not safe_mode or self.config.groq_key):
+        if can_summarize:
             oldest = []
             summary_tokens = 500
             remaining = GROQ_TOKENS_PER_MINUTE - summary_tokens - groq_context_cost(SUMMARY_PROMPT + memory.summary)
