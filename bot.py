@@ -1192,36 +1192,42 @@ class ChatBot:
         return answer
 
     async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
-        recent = deque(chain(memory.recent, messages), maxlen=2 * HISTORY_MESSAGES)
+        recent = deque(chain(memory.recent, messages))
         updated = ChatMemory(recent, memory.summary)
-        overflow = max(0, len(updated.recent) - HISTORY_MESSAGES)
-        self.store.save(chat_id, updated)
-        memory.recent = updated.recent
-        if not overflow or (safe_mode and not self.config.groq_key):
-            return
-        oldest = []
-        summary_tokens = 500
-        remaining = GROQ_TOKENS_PER_MINUTE - summary_tokens - groq_context_cost(SUMMARY_PROMPT + memory.summary)
-        for entry in islice(updated.recent, overflow):
-            cost = groq_context_cost(entry["content"])
-            if oldest and cost > remaining:
-                break
-            remaining -= cost
-            oldest.append({"role": entry["role"], "content": entry["content"]})
-        try:
-            summary = await self.request_completion([
-                {"role": "system", "content": SUMMARY_PROMPT},
-                {"role": "user", "content": json.dumps({
-                    "previous_summary": memory.summary,
-                    "messages": oldest,
-                }, ensure_ascii=False)},
-            ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=summary_tokens,
-                safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model)
-        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-            LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
-        else:
-            updated.recent = deque(islice(updated.recent, len(oldest), None))
-            updated.summary = summary[:2000]
+        overflow = max(0, len(recent) - HISTORY_MESSAGES)
+        expires = max(0, len(recent) - 2 * HISTORY_MESSAGES)
+        if not expires:
+            self.store.save(chat_id, updated)
+            memory.recent = recent
+
+        summarized = 0
+        if overflow and (not safe_mode or self.config.groq_key):
+            oldest = []
+            summary_tokens = 500
+            remaining = GROQ_TOKENS_PER_MINUTE - summary_tokens - groq_context_cost(SUMMARY_PROMPT + memory.summary)
+            for entry in islice(recent, overflow):
+                cost = groq_context_cost(entry["content"])
+                if oldest and cost > remaining:
+                    break
+                remaining -= cost
+                oldest.append({"role": entry["role"], "content": entry["content"]})
+            try:
+                summary = await self.request_completion([
+                    {"role": "system", "content": SUMMARY_PROMPT},
+                    {"role": "user", "content": json.dumps({
+                        "previous_summary": memory.summary,
+                        "messages": oldest,
+                    }, ensure_ascii=False)},
+                ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=summary_tokens,
+                    safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
+            else:
+                summarized = len(oldest)
+                updated.summary = summary[:2000]
+
+        if summarized or expires:
+            updated.recent = deque(islice(recent, max(summarized, expires), None))
             self.store.save(chat_id, updated)
             memory.recent = updated.recent
             memory.summary = updated.summary

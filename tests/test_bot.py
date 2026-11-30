@@ -2180,6 +2180,38 @@ def test_missing_groq_key_bounds_pending_history_and_retries_oldest_first(tmp_pa
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("summary_fails", [False, True])
+def test_full_history_is_summarized_before_expiring_old_entries(tmp_path, monkeypatch, summary_fails):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
+    entries = [{"role": "user", "content": f"запись {i}"} for i in range(5)]
+    summaries = []
+
+    async def run():
+        def api(request):
+            assert request.url.host == "api.groq.com"
+            payload = json.loads(request.content)["messages"]
+            assert payload[0]["content"] == SUMMARY_PROMPT
+            summaries.append(json.loads(payload[1]["content"])["messages"])
+            assert list(bot.store.load()[-1].recent) == entries[:4]
+            return httpx.Response(503) if summary_fails else completion("пересказ")
+
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque(entries[:4]))
+                bot.store.save(-1, memory)
+                await bot.remember(-1, memory, entries[4], safe_mode=True)
+                assert summaries == [entries[:3]]
+                assert list(memory.recent) == (entries[1:] if summary_fails else entries[3:])
+                assert memory.summary == ("" if summary_fails else "пересказ")
+                assert bot.store.load()[-1] == memory
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+
+
 def test_failed_sqlite_write_preserves_history_for_next_summary(tmp_path):
     summaries = []
 
