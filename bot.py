@@ -32,6 +32,8 @@ from telegram_common import split_text
 
 
 LOG = logging.getLogger(__name__)
+GROQ_BASE_URL = "https://api.groq.com/openai/v1/"
+GROQ_TEXT_MODEL = "openai/gpt-oss-120b"
 DEFAULT_APISFREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
@@ -42,6 +44,7 @@ DEFAULT_APISFREELLM_API_KEY = "free"
 DEFAULT_UNCENSOREDLABS_MODEL = "deepseek-v4.1-flash-abliterated-fast"
 DEFAULT_UNCENSOREDLABS_SAFE_MODEL = "deepseek-v4.1-flash-fast"
 DEFAULT_KAMINET_MODEL = "(R) gpt-4o-mini"
+DEFAULT_PRIVILEGED_USER_IDS = frozenset({7569434679, 1769759296})
 DEFAULT_BOT_NAME = "Нори"
 DEFAULT_DB_PATH = Path(".nori/chat-memory.sqlite3")
 NORI_COMMAND = re.compile(r"^/nori(?:@([a-z0-9_]+))?(?=\s|$)\s*(.*)$", re.IGNORECASE | re.DOTALL)
@@ -86,6 +89,8 @@ BOUNDARY_TIMEOUT = 5
 BOUNDARY_REFUSAL = "Не, с этим не помогу."
 SAFE_REFUSAL = "Извини, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
+GROQ_SLOTS = asyncio.Semaphore(2)
+GROQ_TIMEOUT = 25
 APISFREELLM_SLOTS = asyncio.Semaphore(2)
 APISFREELLM_PACING_LOCK = asyncio.Lock()
 APISFREELLM_MIN_INTERVAL = 1.0
@@ -94,7 +99,6 @@ _apisfreellm_next_request_at = 0.0
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
-UNCENSOREDLABS_SAFE_TIMEOUT = 25
 KAMINET_SLOTS = asyncio.Semaphore(2)
 KAMINET_TIMEOUT = 10
 UNLEASHED_RETRY_DELAYS = (0.5, 1.0)
@@ -383,7 +387,8 @@ class Config:
         return cls(
             token, api_key, model, search_enabled, keenable_key, name, db_path, groq_key, vision_model, sticker_set,
             uncensoredlabs_key=uncensoredlabs_key, uncensoredlabs_model=uncensoredlabs_model,
-            uncensoredlabs_safe_model=safe_model, privileged_user_ids=frozenset(map(int, ids)),
+            uncensoredlabs_safe_model=safe_model,
+            privileged_user_ids=frozenset(map(int, ids)) if ids else DEFAULT_PRIVILEGED_USER_IDS,
             maintenance_text=os.environ.get("NORI_MAINTENANCE_TEXT", ""),
             kaminet_key=os.environ.get("KAMINET_API_KEY", "").strip(),
             kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
@@ -710,16 +715,20 @@ class ChatBot:
         self.quota_cooldown_until = 0.0
         self.sticker_ids: dict[str, str] | None = None
 
-    def should_chime_in(self, memory: ChatMemory, text: str) -> bool:
+    def should_chime_in(self, memory: ChatMemory, text: str, *, safe_mode: bool) -> bool:
         now = time.monotonic()
-        if (
-            memory.messages_since_reply < CHIME_MIN_MESSAGES
-            or now < max(memory.next_chime_at, self.next_chime_at)
-            or not (
+        if safe_mode:
+            provider_available = bool(self.config.groq_key) and not GROQ_SLOTS.locked()
+        else:
+            provider_available = (
                 (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
                 or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
                 or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
             )
+        if (
+            memory.messages_since_reply < CHIME_MIN_MESSAGES
+            or now < max(memory.next_chime_at, self.next_chime_at)
+            or not provider_available
             or text.startswith("/")
             or len(text) < 40
             or not CHIME_TOPICS.search(text)
@@ -818,12 +827,43 @@ class ChatBot:
                 break
         return sources
 
+    async def request_groq(
+        self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
+        skip_if_busy: bool, max_tokens: int, reasoning_effort: str = "none",
+    ) -> str:
+        if not self.config.groq_key:
+            LOG.warning("Строгий режим недоступен: не задан GROQ_API_KEY.")
+            raise ValueError("Для строгого режима требуется GROQ_API_KEY.")
+        if skip_if_busy and GROQ_SLOTS.locked():
+            raise UnleashedBusy
+        timeout = GROQ_TIMEOUT if request_timeout is None else min(GROQ_TIMEOUT, request_timeout)
+        async with GROQ_SLOTS, asyncio.timeout(timeout):
+            response = await self.http.post(
+                f"{GROQ_BASE_URL}chat/completions",
+                headers={"Authorization": f"Bearer {self.config.groq_key}"},
+                json={
+                    "model": GROQ_TEXT_MODEL, "messages": messages, "max_completion_tokens": max_tokens,
+                    "reasoning_effort": "high" if reasoning_effort == "high" else "low",
+                },
+            )
+        return self.completion_text(response, mark_truncated)
+
     async def request_completion(
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
         request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
         validate: Callable[[str], object] | None = None, safe_model: bool = False,
-        allow_fallback: bool = True, kaminet_model: str | None = None, **options,
+        strict_user: bool = False, kaminet_model: str | None = None, **options,
     ) -> str:
+        if strict_user:
+            answer = await self.request_groq(
+                messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                skip_if_busy=skip_if_busy, **options,
+            )
+            if validate is not None:
+                validate(answer)
+            LOG.info("Ответ модели: Groq (%s)", GROQ_TEXT_MODEL)
+            return answer
+
         apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
         if self.config.apisfreellm_enabled and not apisfreellm_skipped:
             timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
@@ -843,8 +883,6 @@ class ChatBot:
             except (TimeoutError, httpx.HTTPError, ValueError) as exc:
                 failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
                 LOG.warning("apisfreellm: %s", failure)
-                if not allow_fallback and not self.config.uncensoredlabs_key:
-                    raise
             else:
                 LOG.info("Ответ модели: apisfreellm")
                 return answer
@@ -855,8 +893,7 @@ class ChatBot:
         if self.config.uncensoredlabs_key and not uncensoredlabs_skipped:
             primary_options = {"reasoning_effort": "none", **options}
             primary_model = self.config.uncensoredlabs_safe_model if safe_model else self.config.uncensoredlabs_model
-            base_timeout = UNCENSOREDLABS_TIMEOUT if allow_fallback else UNCENSOREDLABS_SAFE_TIMEOUT
-            timeout = base_timeout if request_timeout is None else min(base_timeout, request_timeout)
+            timeout = UNCENSOREDLABS_TIMEOUT if request_timeout is None else min(UNCENSOREDLABS_TIMEOUT, request_timeout)
             try:
                 async with UNCENSOREDLABS_SLOTS, asyncio.timeout(timeout):
                     response = await self.http.post(
@@ -866,35 +903,19 @@ class ChatBot:
                     )
                 answer = self.completion_text(response, mark_truncated)
             except httpx.HTTPStatusError as exc:
-                if not allow_fallback:
-                    LOG.warning("UncensoredLabs: HTTP %s, строгий режим без переключения на UnleashedAPI",
-                                exc.response.status_code)
-                    raise
                 LOG.warning("UncensoredLabs: HTTP %s, переключение на UnleashedAPI", exc.response.status_code)
             except (TimeoutError, httpx.RequestError, ValueError) as exc:
-                if not allow_fallback:
-                    LOG.warning("UncensoredLabs: %s, строгий режим без переключения на UnleashedAPI",
-                                type(exc).__name__)
-                    raise
                 LOG.warning("UncensoredLabs: %s, переключение на UnleashedAPI", type(exc).__name__)
             else:
                 try:
                     if validate is not None:
                         validate(answer)
                 except ValueError:
-                    if not allow_fallback:
-                        LOG.warning("UncensoredLabs: ValueError, строгий режим без переключения на UnleashedAPI")
-                        raise
                     retry_429 = False
                     LOG.warning("UncensoredLabs: ValueError, переключение на UnleashedAPI")
                 else:
                     LOG.info("Ответ модели: UncensoredLabs")
                     return answer
-        elif not allow_fallback:
-            if apisfreellm_skipped or uncensoredlabs_skipped:
-                raise UnleashedBusy
-            LOG.warning("Строгий режим недоступен: не задан UNCENSOREDLABS_API_KEY.")
-            raise ValueError("Для строгого режима требуется UNCENSOREDLABS_API_KEY.")
 
         unleashed_on_cooldown = (
             skip_if_busy and (self.config.apisfreellm_enabled or self.config.uncensoredlabs_key)
@@ -1012,8 +1033,8 @@ class ChatBot:
         try:
             verdict = await self.request_completion(
                 [{"role": "system", "content": prompt}, latest],
-                request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none", max_tokens=8,
-                validate=parse, safe_model=safe_mode, allow_fallback=not safe_mode,
+                request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none",
+                max_tokens=512 if safe_mode else 8, validate=parse, strict_user=safe_mode,
                 kaminet_model=self.config.kaminet_boundary_model,
             )
             blocked, complex_request = parse(verdict)
@@ -1029,7 +1050,6 @@ class ChatBot:
         people: list[dict[str, str]] | None = None, spontaneous: bool = False, speak: bool = False,
         safe_mode: bool = False, group_dialogue: GroupDialogue | None = None, skill_active: bool = False,
     ) -> str:
-        strict_user = safe_mode
         use_safe_model = safe_mode or spontaneous
         prompt = SAFE_SYSTEM_PROMPT if use_safe_model else SYSTEM_PROMPT
         if group_dialogue:
@@ -1078,7 +1098,7 @@ class ChatBot:
         budget = 120 if spontaneous else (REASONING_MAX_TOKENS if reasoning else REPLY_MAX_TOKENS)
         return await self.request_completion(
             [*messages, *recent, latest], mark_truncated=True, skip_if_busy=spontaneous,
-            max_tokens=budget, safe_model=use_safe_model, allow_fallback=not strict_user, **options,
+            max_tokens=budget, safe_model=use_safe_model, strict_user=safe_mode, **options,
         )
 
     async def generate_reply(
@@ -1139,7 +1159,7 @@ class ChatBot:
                 return None if spontaneous else refusal
         return answer
 
-    async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry):
+    async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
         updated = ChatMemory(deque([*memory.recent, *messages]), memory.summary)
         overflow = max(0, len(updated.recent) - HISTORY_MESSAGES)
         oldest = [updated.recent.popleft() for _ in range(overflow)]
@@ -1155,7 +1175,7 @@ class ChatBot:
                     "messages": [{"role": entry["role"], "content": entry["content"]} for entry in oldest],
                 }, ensure_ascii=False)},
             ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=500,
-                safe_model=True, kaminet_model=self.config.kaminet_summary_model)
+                safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
         else:
@@ -1378,13 +1398,13 @@ class ChatBot:
             group_dialogue = GroupDialogue(user.id if user else None, topic_id)
         if spontaneous:
             memory.messages_since_reply += 1
-            if not group or media is not None or not self.should_chime_in(memory, text.strip()):
-                await self.remember(chat_id, memory, original)
+            if not group or media is not None or not self.should_chime_in(memory, text.strip(), safe_mode=safe_mode):
+                await self.remember(chat_id, memory, original, safe_mode=safe_mode)
                 return
             query = text.strip()
         if not query and not media and not starting_skill:
             if group and text.strip():
-                await self.remember(chat_id, memory, original)
+                await self.remember(chat_id, memory, original, safe_mode=safe_mode)
             await message.reply_text("Напишите сообщение текстом.")
             memory.messages_since_reply = 0
             return
@@ -1465,7 +1485,7 @@ class ChatBot:
                     self.active_skills[skill_scope] = skill_session
         finally:
             if saved:
-                await self.remember(chat_id, memory, *saved)
+                await self.remember(chat_id, memory, *saved, safe_mode=safe_mode)
 
 
 @asynccontextmanager
@@ -1519,8 +1539,6 @@ def main():
         raise SystemExit(str(exc)) from None
     if config.maintenance_text:
         LOG.info("Нори: включён режим техработ.")
-    elif not config.privileged_user_ids:
-        LOG.info("NORI_PRIVILEGED_USER_IDS не задан: для адресованных ответов всем доступен прежний режим.")
     build_application(config).run_polling(allowed_updates=[Update.MESSAGE])
 
 
