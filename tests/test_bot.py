@@ -743,7 +743,10 @@ def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
 
 @pytest.mark.parametrize("group", [False, True])
 def test_groq_reply_limits_old_context_without_changing_stored_history(tmp_path, group):
-    entries = [{"role": "user", "content": f"История {i}:" + " hello" * 90} for i in range(100)]
+    dialogue = [{"role": "user", "content": "Меня зовут Ира."}, {"role": "assistant", "content": "Привет, Ира!"}]
+    associated = [{**entry, "participant_id": 456} for entry in dialogue] if group else []
+    entries = [{"role": "user", "content": f"История {i}:" + " hello" * 90} for i in range(100 - len(associated))]
+    stored = [*associated, *entries]
     latest = {"role": "user", "content": "Скажи привет."}
     calls = []
 
@@ -751,6 +754,8 @@ def test_groq_reply_limits_old_context_without_changing_stored_history(tmp_path,
         prompt = json.loads(request.content)["messages"]
         assert prompt[-1] == latest
         history = group_background(prompt[1]) if group else prompt[1:-1]
+        if group:
+            assert prompt[2:-1] == dialogue
         calls.append(history)
         return completion("Привет!")
 
@@ -758,14 +763,14 @@ def test_groq_reply_limits_old_context_without_changing_stored_history(tmp_path,
         config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
         async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
             bot = ChatBot(config, http)
-            memory = ChatMemory(recent=deque(entries))
+            memory = ChatMemory(recent=deque(stored))
             group_dialogue = GroupDialogue(456, None) if group else None
             try:
                 for strict in (False, True):
                     assert await bot.complete(
                         memory, latest, [], safe_mode=strict, group_dialogue=group_dialogue,
                     ) == "Привет!"
-                assert list(memory.recent) == entries
+                assert list(memory.recent) == stored
             finally:
                 bot.store.close()
 
