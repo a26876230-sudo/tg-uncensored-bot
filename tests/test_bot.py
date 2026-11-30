@@ -2101,7 +2101,7 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
         assert messages[1]["content"].endswith(f'"пересказ {expected_number}"')
         assert len(messages) == 4
         assert group_background(messages[2]) == [
-            {"role": "user", "content": f"Owner: запись {i}"} for i in range(1 if second_summary_fails else 2, 102)
+            {"role": "user", "content": f"Owner: запись {i}"} for i in range(2, 102)
         ]
         assert messages[-1]["content"] == "Owner: Нори, что я говорил?"
         return completion("ответ")
@@ -2123,14 +2123,21 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
     ]
 
 
-def test_missing_groq_key_preserves_history_across_restart_and_retries_oldest_first(tmp_path, monkeypatch):
-    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
-    entries = [{"role": "user", "content": f"запись {i}" + " hello" * 90} for i in range(30)]
+@pytest.mark.parametrize("strict", [False, True])
+def test_missing_groq_key_bounds_pending_history_and_retries_oldest_first(tmp_path, monkeypatch, strict):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 20)
+    entries = [{"role": "user", "content": f"запись {i}" + " hello" * 90} for i in range(45)]
+    retained = entries[-40:]
+    latest = {"role": "user", "content": "Скажи привет."}
     summarized = []
 
     def api(request):
-        assert request.url.host == "api.groq.com"
+        assert request.url.host == ("api.groq.com" if strict else "api.unleashedapi.com")
         payload = json.loads(request.content)["messages"]
+        if payload[-1] == latest:
+            assert not strict
+            assert payload[1:-1] == entries[-20:]
+            return completion("Привет!")
         assert payload[0]["content"] == SUMMARY_PROMPT
         summarized.extend(json.loads(payload[1]["content"])["messages"])
         return completion("пересказ после восстановления")
@@ -2141,8 +2148,10 @@ def test_missing_groq_key_preserves_history_across_restart_and_retries_oldest_fi
             bot = ChatBot(Config("123:fake", "ulk-fake", db_path=db), http)
             try:
                 memory = ChatMemory()
-                await bot.remember(-1, memory, *entries, safe_mode=True)
-                assert list(memory.recent) == entries
+                for entry in entries:
+                    await bot.remember(-1, memory, entry, safe_mode=True)
+                    assert len(bot.store.load()[-1].recent) <= 40
+                assert list(memory.recent) == retained
                 assert bot.store.load()[-1] == memory
                 assert not summarized
             finally:
@@ -2151,11 +2160,13 @@ def test_missing_groq_key_preserves_history_across_restart_and_retries_oldest_fi
             bot = ChatBot(Config("123:fake", "ulk-fake", db_path=db, groq_key="groq-fake"), http)
             try:
                 memory = bot.memories[-1]
-                assert list(memory.recent) == entries
-                await bot.remember(-1, memory, safe_mode=True)
-                assert 0 < len(summarized) < len(entries) - 2
-                assert summarized == entries[:len(summarized)]
-                assert list(memory.recent) == entries[len(summarized):]
+                assert list(memory.recent) == retained
+                if not strict:
+                    assert await bot.complete(memory, latest, []) == "Привет!"
+                await bot.remember(-1, memory, safe_mode=strict)
+                assert 0 < len(summarized) < 20
+                assert summarized == retained[:len(summarized)]
+                assert list(memory.recent) == retained[len(summarized):]
                 assert memory.summary == "пересказ после восстановления"
                 assert bot.store.load()[-1] == memory
             finally:

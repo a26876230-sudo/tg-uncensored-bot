@@ -11,7 +11,7 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
-from itertools import islice
+from itertools import chain, islice
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -1089,7 +1089,8 @@ class ChatBot:
                     + json.dumps(people, ensure_ascii=False)
                 ),
             })
-        history = memory.recent
+        pending = max(0, len(memory.recent) - HISTORY_MESSAGES)
+        history = deque(islice(memory.recent, pending, None))
         if safe_mode:
             remaining = GROQ_TOKENS_PER_MINUTE - budget - GROQ_REPLY_PROMPT_RESERVE - groq_context_cost(latest["content"])
             context = deque()
@@ -1185,7 +1186,8 @@ class ChatBot:
         return answer
 
     async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
-        updated = ChatMemory(deque([*memory.recent, *messages]), memory.summary)
+        recent = deque(chain(memory.recent, messages), maxlen=2 * HISTORY_MESSAGES)
+        updated = ChatMemory(recent, memory.summary)
         overflow = max(0, len(updated.recent) - HISTORY_MESSAGES)
         self.store.save(chat_id, updated)
         memory.recent = updated.recent
@@ -1195,11 +1197,10 @@ class ChatBot:
         summary_tokens = 500
         remaining = GROQ_TOKENS_PER_MINUTE - summary_tokens - groq_context_cost(SUMMARY_PROMPT + memory.summary)
         for entry in islice(updated.recent, overflow):
-            if safe_mode:
-                cost = groq_context_cost(entry["content"])
-                if oldest and cost > remaining:
-                    break
-                remaining -= cost
+            cost = groq_context_cost(entry["content"])
+            if oldest and cost > remaining:
+                break
+            remaining -= cost
             oldest.append({"role": entry["role"], "content": entry["content"]})
         try:
             summary = await self.request_completion([
