@@ -2101,7 +2101,7 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
         assert messages[1]["content"].endswith(f'"пересказ {expected_number}"')
         assert len(messages) == 4
         assert group_background(messages[2]) == [
-            {"role": "user", "content": f"Owner: запись {i}"} for i in range(2, 102)
+            {"role": "user", "content": f"Owner: запись {i}"} for i in range(1 if second_summary_fails else 2, 102)
         ]
         assert messages[-1]["content"] == "Owner: Нори, что я говорил?"
         return completion("ответ")
@@ -2116,9 +2116,52 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
             {"role": "user", "content": f"Owner: запись {i}"} for i in indices
         ]}
         for previous, indices in (
-            ("", [0]), ("пересказ 1", [1]), ("пересказ 1" if second_summary_fails else "пересказ 2", [2, 3]),
+            ("", [0]),
+            ("пересказ 1", [1]),
+            ("пересказ 1", [1, 2, 3]) if second_summary_fails else ("пересказ 2", [2, 3]),
         )
     ]
+
+
+def test_missing_groq_key_preserves_history_across_restart_and_retries_oldest_first(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
+    entries = [{"role": "user", "content": f"запись {i}" + " hello" * 90} for i in range(30)]
+    summarized = []
+
+    def api(request):
+        assert request.url.host == "api.groq.com"
+        payload = json.loads(request.content)["messages"]
+        assert payload[0]["content"] == SUMMARY_PROMPT
+        summarized.extend(json.loads(payload[1]["content"])["messages"])
+        return completion("пересказ после восстановления")
+
+    async def run():
+        db = tmp_path / "chat.sqlite3"
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(Config("123:fake", "ulk-fake", db_path=db), http)
+            try:
+                memory = ChatMemory()
+                await bot.remember(-1, memory, *entries, safe_mode=True)
+                assert list(memory.recent) == entries
+                assert bot.store.load()[-1] == memory
+                assert not summarized
+            finally:
+                bot.store.close()
+
+            bot = ChatBot(Config("123:fake", "ulk-fake", db_path=db, groq_key="groq-fake"), http)
+            try:
+                memory = bot.memories[-1]
+                assert list(memory.recent) == entries
+                await bot.remember(-1, memory, safe_mode=True)
+                assert 0 < len(summarized) < len(entries) - 2
+                assert summarized == entries[:len(summarized)]
+                assert list(memory.recent) == entries[len(summarized):]
+                assert memory.summary == "пересказ после восстановления"
+                assert bot.store.load()[-1] == memory
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
 
 
 def test_failed_sqlite_write_preserves_history_for_next_summary(tmp_path):

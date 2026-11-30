@@ -1187,25 +1187,36 @@ class ChatBot:
     async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
         updated = ChatMemory(deque([*memory.recent, *messages]), memory.summary)
         overflow = max(0, len(updated.recent) - HISTORY_MESSAGES)
-        oldest = [updated.recent.popleft() for _ in range(overflow)]
         self.store.save(chat_id, updated)
         memory.recent = updated.recent
-        if not oldest:
+        if not overflow or (safe_mode and not self.config.groq_key):
             return
+        oldest = []
+        summary_tokens = 500
+        remaining = GROQ_TOKENS_PER_MINUTE - summary_tokens - groq_context_cost(SUMMARY_PROMPT + memory.summary)
+        for entry in islice(updated.recent, overflow):
+            if safe_mode:
+                cost = groq_context_cost(entry["content"])
+                if oldest and cost > remaining:
+                    break
+                remaining -= cost
+            oldest.append({"role": entry["role"], "content": entry["content"]})
         try:
             summary = await self.request_completion([
                 {"role": "system", "content": SUMMARY_PROMPT},
                 {"role": "user", "content": json.dumps({
                     "previous_summary": memory.summary,
-                    "messages": [{"role": entry["role"], "content": entry["content"]} for entry in oldest],
+                    "messages": oldest,
                 }, ensure_ascii=False)},
-            ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=500,
+            ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=summary_tokens,
                 safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
             LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
         else:
+            updated.recent = deque(islice(updated.recent, len(oldest), None))
             updated.summary = summary[:2000]
             self.store.save(chat_id, updated)
+            memory.recent = updated.recent
             memory.summary = updated.summary
 
     def addressed_query(self, message: Message, text: str, bot_id: int, username: str) -> AddressedQuery | None:
