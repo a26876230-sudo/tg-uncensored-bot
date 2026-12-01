@@ -12,7 +12,9 @@ from telegram import Update
 from telegram.request import HTTPXRequest
 
 from site_files import SiteFiles
-from bridge import GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Webhook, build_application
+from bridge import (
+    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Modes, Webhook, build_application,
+)
 
 
 def make_message(user_id=111, **fields):
@@ -27,9 +29,9 @@ def make_message(user_id=111, **fields):
 GUESTS = {444: Webhook("https://guest.example/hook", "guest-secret"), 555: None}
 
 
-def make_bridge(transport, groq=None, files=None):
+def make_bridge(transport, groq=None, files=None, modes=None):
     config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret", GUESTS)
-    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files)
+    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files, modes)
 
 
 def route(bridge, message):
@@ -56,14 +58,14 @@ def make_voice(transcript):
 
 
 @pytest.mark.parametrize(
-    ("user_id", "url", "secret"),
+    ("user_id", "url", "secret", "mode"),
     [
-        (111, "https://devin.example/hook", "fake-secret"),
-        (444, "https://guest.example/hook", "guest-secret"),
+        (111, "https://devin.example/hook", "fake-secret", "ultra"),
+        (444, "https://guest.example/hook", "guest-secret", "normal"),
     ],
 )
 @pytest.mark.parametrize("kind", ["text", "voice"])
-def test_owner_and_guest_reach_only_their_own_webhook(user_id, url, secret, kind):
+def test_owner_and_guest_reach_only_their_own_webhook(user_id, url, secret, mode, kind):
     media, groq = make_voice("Собери APK")
     fields = {"voice": media} if kind == "voice" else {"text": "Собери APK"}
     message = make_message(user_id, **fields)
@@ -76,9 +78,95 @@ def test_owner_and_guest_reach_only_their_own_webhook(user_id, url, secret, kind
     route(make_bridge(post, groq), message)
     assert requests == [(url, secret, {
         "source": "telegram", "kind": kind, "chat_id": user_id,
-        "message_id": 42, "from": "owner", "text": "Собери APK",
+        "message_id": 42, "from": "owner", "text": "Собери APK", "mode": mode,
     })]
     assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+
+
+def press(bridge, user_id, *texts):
+    """Открывает меню /mode, нажимает кнопки и отправляет задачу; возвращает ответы бота."""
+    message = make_message(user_id)
+
+    async def run():
+        async with bridge.http:
+            await bridge.show_modes(SimpleNamespace(message=message), None)
+            for text in texts:
+                message.text = text
+                await bridge.choose_mode(SimpleNamespace(message=message), None)
+            message.text = "Собери APK"
+            await bridge.handle_message(SimpleNamespace(message=message), None)
+    asyncio.run(run())
+    return message.reply_text.await_args_list
+
+
+@pytest.mark.parametrize(
+    ("user_id", "current", "button", "chosen", "name"),
+    [(111, "Ультра", "🚀 Нормал", "normal", "Нормал"), (444, "Нормал", "⚡ Ультра", "ultra", "Ультра")],
+)
+def test_mode_menu_choice_is_sent_with_later_tasks_and_survives_restart(
+    tmp_path, user_id, current, button, chosen, name,
+):
+    forwarded = []
+
+    def post(request):
+        forwarded.append(json.loads(request.content)["mode"])
+        return httpx.Response(204)
+
+    path = tmp_path / "state" / "modes.json"
+    menu, confirmation, _ = press(make_bridge(post, modes=Modes(path)), user_id, button)
+    assert menu.args == (f"Сейчас режим: {current}. Выберите режим для новых задач:",)
+    assert [[key.text for key in row] for row in menu.kwargs["reply_markup"].keyboard] == [["🚀 Нормал", "⚡ Ультра"]]
+    assert confirmation.args == (f"Режим: {name}. Новые задачи пойдут в нём.",)
+    assert confirmation.kwargs["reply_markup"].remove_keyboard
+
+    menu, _ = press(make_bridge(post, modes=Modes(path)), user_id)
+    assert menu.args == (f"Сейчас режим: {name}. Выберите режим для новых задач:",)
+    assert forwarded == [chosen, chosen]
+
+
+def test_mode_choice_of_one_chat_does_not_change_another(tmp_path):
+    forwarded = []
+
+    def post(request):
+        forwarded.append(json.loads(request.content)["mode"])
+        return httpx.Response(204)
+
+    modes = Modes(tmp_path / "modes.json")
+    press(make_bridge(post, modes=modes), 444, "⚡ Ультра")
+    press(make_bridge(post, modes=modes), 111, "🚀 Нормал")
+    press(make_bridge(post, modes=modes), 222)
+    assert forwarded == ["ultra", "normal", "ultra"]
+
+
+@pytest.mark.parametrize("content", ["not json", '["ultra"]', '{"444": "turbo"}', '{"444": ["ultra"]}', '{"444": {}}'])
+def test_unreadable_mode_file_falls_back_to_defaults(tmp_path, content):
+    path = tmp_path / "modes.json"
+    path.write_text(content)
+    bridge = make_bridge(lambda request: httpx.Response(204), modes=Modes(path))
+    assert (bridge.mode(111), bridge.mode(444)) == ("ultra", "normal")
+
+
+def test_mode_that_could_not_be_saved_is_used_but_the_chat_is_warned(tmp_path):
+    forwarded = []
+
+    def post(request):
+        forwarded.append(json.loads(request.content)["mode"])
+        return httpx.Response(204)
+
+    (tmp_path / "taken").write_text("")
+    _, confirmation, _ = press(make_bridge(post, modes=Modes(tmp_path / "taken" / "modes.json")), 444, "⚡ Ультра")
+    assert confirmation.args == (
+        "Режим: Ультра. Новые задачи пойдут в нём. "
+        "⚠️ Сохранить выбор не удалось: после перезапуска моста выберите режим снова.",
+    )
+    assert forwarded == ["ultra"]
+
+
+def test_strangers_cannot_open_the_mode_menu_or_choose(tmp_path):
+    path = tmp_path / "modes.json"
+    replies = press(make_bridge(lambda request: pytest.fail("unexpected webhook"), modes=Modes(path)), 333, "⚡ Ультра")
+    assert {call.args for call in replies} == {("Нет доступа. Ваш Telegram ID: 333",)}
+    assert not path.exists()
 
 
 @pytest.mark.parametrize("kind", ["text", "voice"])
@@ -101,7 +189,7 @@ def test_guest_replies_do_not_name_the_owner_setup():
             await bridge.handle_message(SimpleNamespace(message=message), None)
     asyncio.run(run())
     assert [call.args[0] for call in message.reply_text.await_args_list] == [
-        "Отправьте текст или голосовое сообщение — передам задачу.",
+        "Отправьте текст или голосовое сообщение — передам задачу. Режим выбирается командой /mode.",
         "❌ Не удалось передать задачу.",
     ]
 
@@ -261,6 +349,7 @@ def test_transcribes_and_echoes_before_forwarding(field, file_name, caption):
             "source": "telegram", "kind": "voice", "chat_id": 222,
             "message_id": 42, "from": "owner",
             "text": "Это обновление приложения\n\n🎙 Собери APK" if caption else "Собери APK",
+            "mode": "ultra",
         }
         return httpx.Response(204)
 
@@ -278,7 +367,7 @@ def test_document_metadata_and_failed_webhook():
     def post(request):
         assert json.loads(request.content) == {
             "source": "telegram", "kind": "text", "chat_id": 111,
-            "message_id": 42, "from": "Owner Name", "text": "Смотри файл",
+            "message_id": 42, "from": "Owner Name", "text": "Смотри файл", "mode": "ultra",
             "attachments": [{"file_id": "document-id", "file_name": "task.txt"}],
         }
         return httpx.Response(403)
@@ -293,10 +382,19 @@ def test_document_metadata_and_failed_webhook():
         ("Собери APK", "✅ Передал задачу", True),
         ("/health check APK", "✅ Передал задачу", True),
         ("/id", "Ваш Telegram ID: 111", False),
-        ("/start", "Отправьте текст или голосовое сообщение — передам задачу в Software Factory.", False),
+        (
+            "/start",
+            "Отправьте текст или голосовое сообщение — передам задачу в Software Factory. "
+            "Режим выбирается командой /mode.",
+            False,
+        ),
+        ("/mode", "Сейчас режим: Ультра. Выберите режим для новых задач:", False),
+        ("🚀 Нормал", "Режим: Нормал. Новые задачи пойдут в нём.", False),
+        ("🚀 Нормал и побыстрее", "✅ Передал задачу", True),
     ],
 )
-def test_application_dispatches_text_to_local_webhook(monkeypatch, text, reply, forwarded):
+def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, text, reply, forwarded):
+    monkeypatch.setenv("BRIDGE_MODES_FILE", str(tmp_path / "modes.json"))
     received = []
     telegram_calls = []
 
@@ -363,7 +461,7 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, text, reply, 
 
     expected = [("/hook", "fake-secret", {
         "source": "telegram", "kind": "text", "chat_id": 111,
-        "message_id": 42, "from": "owner", "text": text,
+        "message_id": 42, "from": "owner", "text": text, "mode": "ultra",
     })]
     assert received == (expected if forwarded else [])
     assert [(call["chat_id"], call["text"]) for call in telegram_calls] == [
