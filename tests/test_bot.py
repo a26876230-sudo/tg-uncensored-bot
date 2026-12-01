@@ -624,11 +624,13 @@ def test_completion_without_primary_key_uses_only_existing_provider(dispatch):
 
 
 @pytest.mark.parametrize("base_url", [None, "https://apisfreellm.example/v1/"])
-def test_apisfreellm_is_tried_first_without_a_key(dispatch, base_url):
+def test_apisfreellm_is_fallback_without_a_key(dispatch, base_url):
     calls = []
 
     def api(request):
         calls.append(str(request.url))
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com"}:
+            return httpx.Response(503)
         assert request.headers["Authorization"] == "Bearer free"
         body = json.loads(request.content)
         assert body["model"] == "free-ai"
@@ -640,7 +642,11 @@ def test_apisfreellm_is_tried_first_without_a_key(dispatch, base_url):
         api, [make_message("привет")], apisfreellm_enabled=True, apisfreellm_base_url=base_url,
         primary_key="ul-fake", kaminet_key="ka-fake",
     ) == [(456, "Ответ apisfreellm.")]
-    assert calls == [f"{(base_url or 'https://api.apisfreellm.com/v1').rstrip('/')}/chat/completions"]
+    assert calls == [
+        "https://uncensoredlabs.dev/v1/chat/completions",
+        "https://api.unleashedapi.com/v1/chat/completions",
+        f"{(base_url or 'https://api.apisfreellm.com/v1').rstrip('/')}/chat/completions",
+    ]
 
 
 def test_apisfreellm_spaces_safety_checks_and_generation(tmp_path, monkeypatch):
@@ -686,14 +692,26 @@ def test_apisfreellm_spaces_safety_checks_and_generation(tmp_path, monkeypatch):
     assert delays == [0.75, 0.75]
 
 
+def test_uncensoredlabs_is_tried_first_before_free_fallbacks(dispatch):
+    calls = []
+
+    def api(request):
+        body = json.loads(request.content)
+        calls.append((request.url.host, body["model"]))
+        return completion("Ответ UncensoredLabs.")
+
+    assert dispatch(
+        api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt",
+        primary_key="ul-fake", kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
+    ) == [(456, "Ответ UncensoredLabs.")]
+    assert calls == [("uncensoredlabs.dev", "deepseek-v4.1-flash-abliterated-fast")]
+
+
 @pytest.mark.parametrize("failure", [None, 402, 429, 503, "empty", "invalid", "network", "timeout"])
 @pytest.mark.parametrize(
-    "hosts", [
-        ["uncensoredlabs.dev"],
-        ["uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"],
-    ],
+    "winner", ["api.unleashedapi.com", "ai.kaminet.xyz"],
 )
-def test_apisfreellm_failure_or_disabled_preserves_existing_fallback_order(dispatch, failure, hosts):
+def test_apisfreellm_failure_or_disabled_preserves_fallback_order(dispatch, failure, winner):
     calls = []
 
     def api(request):
@@ -710,15 +728,22 @@ def test_apisfreellm_failure_or_disabled_preserves_existing_fallback_order(dispa
                 raise httpx.ReadTimeout("timeout", request=request)
             assert isinstance(failure, int)
             return httpx.Response(failure, headers={"Retry-After": "60"} if failure == 429 else None)
-        if host == hosts[-1]:
+        if host == winner:
             return completion("Запасной ответ.")
-        return httpx.Response(503)
+        return httpx.Response(402 if host == "uncensoredlabs.dev" else 503)
 
     assert dispatch(
         api, [make_message("привет")], apisfreellm_enabled=failure is not None,
         primary_key="ul-fake", kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
     ) == [(456, "Запасной ответ.")]
-    assert calls == (["api.apisfreellm.com"] if failure is not None else []) + hosts
+    if winner == "api.unleashedapi.com":
+        assert calls == ["uncensoredlabs.dev", "api.unleashedapi.com"]
+    else:
+        expected = ["uncensoredlabs.dev", "api.unleashedapi.com"]
+        if failure is not None:
+            expected.append("api.apisfreellm.com")
+        expected.append("ai.kaminet.xyz")
+        assert calls == expected
 
 
 def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
@@ -791,7 +816,7 @@ def test_both_routes_preserve_underage_boundary_checks(
     dispatch, privileged_ids, input_prompt, output_prompt, refusal, output_check,
 ):
     blocked_text = "секс несовершеннолетних"
-    host = "api.apisfreellm.com" if 456 in privileged_ids else "api.groq.com"
+    host = "uncensoredlabs.dev" if 456 in privileged_ids else "api.groq.com"
     prompts = []
 
     def model_api(request):
@@ -809,7 +834,7 @@ def test_both_routes_preserve_underage_boundary_checks(
 
     assert dispatch(
         model_api, [make_message("привет" if output_check else blocked_text)], apisfreellm_enabled=True,
-        boundary_api=boundary_api,
+        primary_key="ul-fake", boundary_api=boundary_api,
         privileged_user_ids=frozenset(privileged_ids),
     ) == [(456, refusal)]
     assert prompts == [output_prompt if output_check else input_prompt]
@@ -837,13 +862,13 @@ def test_apisfreellm_chime_in_when_other_providers_are_unavailable(dispatch, mon
 
 
 @pytest.mark.parametrize("failure", [409, 429, 503, "timeout", "empty"])
-def test_freepi_is_free_fallback_between_apisfreellm_and_paid_providers(dispatch, failure):
+def test_freepi_is_fallback_between_apisfreellm_and_kaminet(dispatch, failure):
     calls = []
 
     def api(request):
         host = request.url.host
         calls.append(host)
-        if host == "api.apisfreellm.com":
+        if host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
             return httpx.Response(503)
         if host == "api.freepi.ai":
             assert str(request.url) == "https://api.freepi.ai/v1/chat/completions"
@@ -857,20 +882,22 @@ def test_freepi_is_free_fallback_between_apisfreellm_and_paid_providers(dispatch
             if failure == "empty":
                 return completion(None)
             return httpx.Response(failure)
-        return completion("Ответ UncensoredLabs.")
+        return completion("Ответ Kaminet.")
 
     assert dispatch(
         api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
         kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
-    ) == [(456, "Ответ UncensoredLabs.")]
-    assert calls == ["api.apisfreellm.com", "api.freepi.ai", "uncensoredlabs.dev"]
+    ) == [(456, "Ответ Kaminet.")]
+    assert calls == [
+        "uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com", "api.freepi.ai", "ai.kaminet.xyz",
+    ]
 
 
-def test_freepi_answers_before_paid_providers(dispatch):
+def test_freepi_answers_after_uncensored_and_apisfreellm_fail(dispatch):
     calls = []
 
     def boundary(request):
-        if request.url.host == "api.apisfreellm.com":
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
             return httpx.Response(403)
         assert request.url.host == "api.freepi.ai"
         assert json.loads(request.content)["max_tokens"] == 8 + FREEPI_REASONING_TOKENS
@@ -878,15 +905,15 @@ def test_freepi_answers_before_paid_providers(dispatch):
 
     def api(request):
         calls.append(request.url.host)
-        if request.url.host == "api.apisfreellm.com":
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
             return httpx.Response(403)
         return completion("Ответ freepi.")
 
     assert dispatch(
         api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
-        privileged_user_ids=frozenset({456}), boundary_api=boundary,
+        kaminet_key="ka-fake", privileged_user_ids=frozenset({456}), boundary_api=boundary,
     ) == [(456, "Ответ freepi.")]
-    assert calls == ["api.apisfreellm.com", "api.freepi.ai"]
+    assert calls == ["uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com", "api.freepi.ai"]
 
 
 def test_freepi_is_read_from_env(monkeypatch):

@@ -748,10 +748,10 @@ class ChatBot:
             provider_available = bool(self.config.groq_key) and not GROQ_SLOTS.locked()
         else:
             provider_available = (
-                (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
+                (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
+                or (self.config.api_key and now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
+                or (self.config.apisfreellm_enabled and not APISFREELLM_SLOTS.locked())
                 or (self.config.freepi_token and not FREEPI_SLOTS.locked())
-                or (self.config.uncensoredlabs_key and not UNCENSOREDLABS_SLOTS.locked())
-                or (now >= self.quota_cooldown_until and not UNLEASHED_SLOTS.locked())
             )
         if (
             memory.messages_since_reply < CHIME_MIN_MESSAGES
@@ -892,51 +892,6 @@ class ChatBot:
             LOG.info("Ответ модели: Groq (%s)", GROQ_TEXT_MODEL)
             return answer
 
-        apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
-        if self.config.apisfreellm_enabled and not apisfreellm_skipped:
-            timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
-            apisfreellm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
-            try:
-                async with APISFREELLM_SLOTS:
-                    await wait_for_apisfreellm_request()
-                    async with asyncio.timeout(timeout):
-                        response = await self.http.post(
-                            f"{self.config.apisfreellm_base_url.rstrip('/')}/chat/completions",
-                            headers={"Authorization": f"Bearer {self.config.apisfreellm_key}"},
-                            json={"model": self.config.apisfreellm_model, "messages": messages, **apisfreellm_options},
-                        )
-                answer = self.completion_text(response, mark_truncated)
-                if validate is not None:
-                    validate(answer)
-            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-                LOG.warning("apisfreellm: %s", failure)
-            else:
-                LOG.info("Ответ модели: apisfreellm")
-                return answer
-
-        if self.config.freepi_token and not (skip_if_busy and FREEPI_SLOTS.locked()):
-            timeout = FREEPI_TIMEOUT if request_timeout is None else min(FREEPI_TIMEOUT, request_timeout)
-            freepi_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
-            if "max_tokens" in freepi_options:
-                freepi_options["max_tokens"] += FREEPI_REASONING_TOKENS
-            try:
-                async with FREEPI_SLOTS, asyncio.timeout(timeout):
-                    response = await self.http.post(
-                        f"{FREEPI_BASE_URL}chat/completions",
-                        headers={"Authorization": f"Bearer {self.config.freepi_token}"},
-                        json={"model": self.config.freepi_model, "messages": messages, **freepi_options},
-                    )
-                answer = self.completion_text(response, mark_truncated)
-                if validate is not None:
-                    validate(answer)
-            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-                LOG.warning("freepi: %s", failure)
-            else:
-                LOG.info("Ответ модели: freepi")
-                return answer
-
         uncensoredlabs_skipped = bool(
             self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
         )
@@ -964,29 +919,93 @@ class ChatBot:
                     retry_429 = False
                     LOG.warning("UncensoredLabs: ValueError, переключение на UnleashedAPI")
                 else:
-                    LOG.info("Ответ модели: UncensoredLabs")
+                    LOG.info("Ответ модели: UncensoredLabs (%s)", primary_model)
                     return answer
 
-        unleashed_on_cooldown = (
-            skip_if_busy and (self.config.apisfreellm_enabled or self.config.freepi_token or self.config.uncensoredlabs_key)
-            and time.monotonic() < self.quota_cooldown_until
+        has_fallback = (
+            self.config.apisfreellm_enabled
+            or bool(self.config.freepi_token)
+            or (bool(self.config.kaminet_key) and not uncensoredlabs_skipped)
         )
-        if skip_if_busy and UNLEASHED_SLOTS.locked() and not unleashed_on_cooldown:
-            raise UnleashedBusy
-        try:
-            if unleashed_on_cooldown:
-                raise UnleashedBusy
-            answer = await self.request_unleashed(
-                messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
-                skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
+        last_error: Exception | None = None
+        if self.config.api_key:
+            unleashed_on_cooldown = (
+                skip_if_busy and (self.config.uncensoredlabs_key or has_fallback)
+                and time.monotonic() < self.quota_cooldown_until
             )
-            if self.config.kaminet_key and validate is not None:
-                validate(answer)
-        except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
-            if not self.config.kaminet_key or uncensoredlabs_skipped or (skip_if_busy and KAMINET_SLOTS.locked()):
-                raise
-            failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-            LOG.warning("UnleashedAPI: %s, переключение на kaminet", failure)
+            unleashed_busy = skip_if_busy and UNLEASHED_SLOTS.locked()
+            if unleashed_on_cooldown or unleashed_busy:
+                last_error = UnleashedBusy()
+                if not has_fallback:
+                    raise last_error
+            else:
+                try:
+                    answer = await self.request_unleashed(
+                        messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                        skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
+                    )
+                    if has_fallback and validate is not None:
+                        validate(answer)
+                except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
+                    last_error = exc
+                    if not has_fallback:
+                        raise
+                    failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                    LOG.warning("UnleashedAPI: %s, переключение на резерв", failure)
+                else:
+                    LOG.info("Ответ модели: UnleashedAPI (%s)", self.config.model)
+                    return answer
+
+        apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
+        if self.config.apisfreellm_enabled and not apisfreellm_skipped:
+            timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
+            apisfreellm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with APISFREELLM_SLOTS:
+                    await wait_for_apisfreellm_request()
+                    async with asyncio.timeout(timeout):
+                        response = await self.http.post(
+                            f"{self.config.apisfreellm_base_url.rstrip('/')}/chat/completions",
+                            headers={"Authorization": f"Bearer {self.config.apisfreellm_key}"},
+                            json={"model": self.config.apisfreellm_model, "messages": messages, **apisfreellm_options},
+                        )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                if last_error is None:
+                    last_error = exc
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("apisfreellm: %s", failure)
+            else:
+                LOG.info("Ответ модели: apisfreellm")
+                return answer
+
+        if self.config.freepi_token and not (skip_if_busy and FREEPI_SLOTS.locked()):
+            timeout = FREEPI_TIMEOUT if request_timeout is None else min(FREEPI_TIMEOUT, request_timeout)
+            freepi_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            if "max_tokens" in freepi_options:
+                freepi_options["max_tokens"] += FREEPI_REASONING_TOKENS
+            try:
+                async with FREEPI_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{FREEPI_BASE_URL}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.freepi_token}"},
+                        json={"model": self.config.freepi_model, "messages": messages, **freepi_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                if last_error is None:
+                    last_error = exc
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("freepi: %s", failure)
+            else:
+                LOG.info("Ответ модели: freepi")
+                return answer
+
+        if self.config.kaminet_key and not uncensoredlabs_skipped and not (skip_if_busy and KAMINET_SLOTS.locked()):
             model = kaminet_model or self.config.kaminet_chat_model
             timeout = KAMINET_TIMEOUT if request_timeout is None else min(KAMINET_TIMEOUT, request_timeout)
             kaminet_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
@@ -1001,6 +1020,8 @@ class ChatBot:
                 if validate is not None:
                     validate(answer)
             except (TimeoutError, httpx.HTTPError, ValueError) as fallback_error:
+                if last_error is None:
+                    last_error = fallback_error
                 failure = (
                     fallback_error.response.status_code if isinstance(fallback_error, httpx.HTTPStatusError)
                     else type(fallback_error).__name__
@@ -1009,9 +1030,8 @@ class ChatBot:
             else:
                 LOG.info("Ответ модели: kaminet (%s)", model)
                 return answer
-            raise
-        LOG.info("Ответ модели: UnleashedAPI")
-        return answer
+
+        raise last_error or UnleashedBusy()
 
     async def request_unleashed(
         self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
