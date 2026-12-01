@@ -7,7 +7,7 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
-from telegram import Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import Message, ReplyKeyboardMarkup, Update
 from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -29,6 +29,10 @@ MODE_NAMES = {"normal": "Нормал", "ultra": "Ультра"}
 OWNER_DEFAULT_MODE = "ultra"
 GUEST_DEFAULT_MODE = "normal"
 MODE_NOT_SAVED = " ⚠️ Сохранить выбор не удалось: после перезапуска моста выберите режим снова."
+STATUS_BUTTON = "📊 Статус"
+# Получатель вебхука видит только текст, поэтому вопрос сформулирован целиком.
+STATUS_REQUEST = "📊 Статус: что ты делаешь сейчас и что ждёт меня?"
+STATUS_KEYBOARD = ReplyKeyboardMarkup([[STATUS_BUTTON]], resize_keyboard=True, is_persistent=True)
 
 
 @dataclass(frozen=True)
@@ -171,7 +175,8 @@ class Bridge:
             destination = self.destination(update.message.from_user.id)
             await update.message.reply_text(
                 f"Отправьте текст или голосовое сообщение — передам задачу{destination}. "
-                "Режим выбирается командой /mode."
+                f"Режим выбирается командой /mode, кнопка «{STATUS_BUTTON}» показывает, что сейчас в работе.",
+                reply_markup=STATUS_KEYBOARD,
             )
 
     def mode(self, user_id: int) -> str:
@@ -193,7 +198,7 @@ class Bridge:
             LOG.info("Чат %s выбрал режим %s", update.message.from_user.id, mode)
             note = "" if saved else MODE_NOT_SAVED
             await update.message.reply_text(
-                f"Режим: {MODE_NAMES[mode]}. Новые задачи пойдут в нём.{note}", reply_markup=ReplyKeyboardRemove(),
+                f"Режим: {MODE_NAMES[mode]}. Новые задачи пойдут в нём.{note}", reply_markup=STATUS_KEYBOARD,
             )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -246,20 +251,41 @@ class Bridge:
             return None
         return {"url": url, "file_name": name}
 
+    def payload(self, message: Message, kind: str, text: str) -> dict:
+        sender = message.from_user
+        return {
+            "source": "telegram",
+            "kind": kind,
+            "chat_id": message.chat.id,
+            "message_id": message.message_id,
+            "from": sender.username or sender.full_name,
+            "text": text,
+            "mode": self.mode(sender.id),
+        }
+
+    async def deliver(self, message: Message, payload: dict, done: str, failed: str):
+        try:
+            await self.forward(self.webhook_for(message.from_user.id), payload)
+        except httpx.HTTPError as exc:
+            LOG.warning("Не удалось передать сообщение (%s): %s", payload["kind"], type(exc).__name__)
+            await message.reply_text(f"{failed}{self.destination(message.from_user.id)}.")
+        else:
+            await message.reply_text(done, reply_markup=STATUS_KEYBOARD)
+
+    async def ask_status(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        message = update.message
+        if message and await self.authorized(message):
+            await self.deliver(
+                message, self.payload(message, "status", STATUS_REQUEST),
+                "⏳ Спросил статус, ответ придёт сюда", "❌ Не удалось запросить статус",
+            )
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message or not await self.authorized(message):
             return
         sender = message.from_user
-        payload = {
-            "source": "telegram",
-            "kind": "text",
-            "chat_id": message.chat.id,
-            "message_id": message.message_id,
-            "from": sender.username or sender.full_name,
-            "text": message.text or message.caption or "",
-            "mode": self.mode(sender.id),
-        }
+        payload = self.payload(message, "text", message.text or message.caption or "")
         if message.document or message.photo:
             media = message.document or message.photo[-1]
             name = (message.document.file_name or "document") if message.document else "photo.jpg"
@@ -289,13 +315,7 @@ class Bridge:
         elif not (payload["text"] or payload.get("attachments")):
             return
 
-        try:
-            await self.forward(self.webhook_for(sender.id), payload)
-        except httpx.HTTPError as exc:
-            LOG.warning("Не удалось передать задачу: %s", type(exc).__name__)
-            await message.reply_text(f"❌ Не удалось передать задачу{self.destination(sender.id)}.")
-        else:
-            await message.reply_text("✅ Передал задачу")
+        await self.deliver(message, payload, "✅ Передал задачу", "❌ Не удалось передать задачу")
 
 
 def build_application(config: Config) -> Application:
@@ -314,8 +334,12 @@ def build_application(config: Config) -> Application:
     application.add_handler(CommandHandler("start", bridge.start, filters.UpdateType.MESSAGE))
     application.add_handler(CommandHandler("id", bridge.show_id, filters.UpdateType.MESSAGE))
     application.add_handler(CommandHandler("mode", bridge.show_modes, filters.UpdateType.MESSAGE))
+    application.add_handler(CommandHandler("status", bridge.ask_status, filters.UpdateType.MESSAGE))
     application.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.Text(list(MODE_BUTTONS)), bridge.choose_mode,
+    ))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.Text([STATUS_BUTTON]), bridge.ask_status,
     ))
     application.add_handler(MessageHandler(filters.UpdateType.MESSAGE, bridge.handle_message))
     application.add_error_handler(log_error)
