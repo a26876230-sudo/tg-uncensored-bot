@@ -28,6 +28,7 @@ MODE_BUTTONS = {"🚀 Нормал": "normal", "⚡ Ультра": "ultra"}
 MODE_NAMES = {"normal": "Нормал", "ultra": "Ультра"}
 OWNER_DEFAULT_MODE = "ultra"
 GUEST_DEFAULT_MODE = "normal"
+MODE_NOT_SAVED = " ⚠️ Сохранить выбор не удалось: после перезапуска моста выберите режим снова."
 
 
 @dataclass(frozen=True)
@@ -114,10 +115,11 @@ class Modes:
     def get(self, chat_id: int, default: str) -> str:
         return self.chosen.get(str(chat_id), default)
 
-    def set(self, chat_id: int, mode: str):
+    def set(self, chat_id: int, mode: str) -> bool:
+        """Запоминает режим и сообщает, переживёт ли выбор перезапуск."""
         self.chosen[str(chat_id)] = mode
         if self.path is None:
-            return
+            return False
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             draft = self.path.with_name(self.path.name + ".tmp")
@@ -125,6 +127,8 @@ class Modes:
             draft.replace(self.path)
         except OSError as exc:
             LOG.warning("Не удалось сохранить режимы: %s", type(exc).__name__)
+            return False
+        return True
 
 
 class Bridge:
@@ -185,10 +189,11 @@ class Bridge:
     async def choose_mode(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message and await self.authorized(update.message):
             mode = MODE_BUTTONS[update.message.text]
-            self.modes.set(update.message.from_user.id, mode)
+            saved = self.modes.set(update.message.from_user.id, mode)
             LOG.info("Чат %s выбрал режим %s", update.message.from_user.id, mode)
+            note = "" if saved else MODE_NOT_SAVED
             await update.message.reply_text(
-                f"Режим: {MODE_NAMES[mode]}. Новые задачи пойдут в нём.", reply_markup=ReplyKeyboardRemove(),
+                f"Режим: {MODE_NAMES[mode]}. Новые задачи пойдут в нём.{note}", reply_markup=ReplyKeyboardRemove(),
             )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE):

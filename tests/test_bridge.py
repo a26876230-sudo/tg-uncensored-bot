@@ -146,6 +146,22 @@ def test_unreadable_mode_file_falls_back_to_defaults(tmp_path, content):
     assert (bridge.mode(111), bridge.mode(444)) == ("ultra", "normal")
 
 
+def test_mode_that_could_not_be_saved_is_used_but_the_chat_is_warned(tmp_path):
+    forwarded = []
+
+    def post(request):
+        forwarded.append(json.loads(request.content)["mode"])
+        return httpx.Response(204)
+
+    (tmp_path / "taken").write_text("")
+    _, confirmation, _ = press(make_bridge(post, modes=Modes(tmp_path / "taken" / "modes.json")), 444, "⚡ Ультра")
+    assert confirmation.args == (
+        "Режим: Ультра. Новые задачи пойдут в нём. "
+        "⚠️ Сохранить выбор не удалось: после перезапуска моста выберите режим снова.",
+    )
+    assert forwarded == ["ultra"]
+
+
 def test_strangers_cannot_open_the_mode_menu_or_choose(tmp_path):
     path = tmp_path / "modes.json"
     replies = press(make_bridge(lambda request: pytest.fail("unexpected webhook"), modes=Modes(path)), 333, "⚡ Ультра")
