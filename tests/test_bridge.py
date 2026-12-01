@@ -13,8 +13,8 @@ from telegram.request import HTTPXRequest
 
 from site_files import SiteFiles
 from bridge import (
-    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, Bridge, Config, Modes, Webhook,
-    build_application,
+    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, STATUS_REQUEST, Bridge, Config,
+    Modes, Webhook, build_application,
 )
 from telegram_common import merge_callback
 
@@ -119,7 +119,7 @@ def test_mode_menu_choice_is_sent_with_later_tasks_and_survives_restart(
     assert menu.args == (f"Сейчас режим: {current}. Выберите режим для новых задач:",)
     assert [[key.text for key in row] for row in menu.kwargs["reply_markup"].keyboard] == [["🚀 Нормал", "⚡ Ультра"]]
     assert confirmation.args == (f"Режим: {name}. Новые задачи пойдут в нём.",)
-    assert confirmation.kwargs["reply_markup"].remove_keyboard
+    assert [[key.text for key in row] for row in confirmation.kwargs["reply_markup"].keyboard] == [["📊 Статус"]]
 
     menu, _ = press(make_bridge(post, modes=Modes(path)), user_id)
     assert menu.args == (f"Сейчас режим: {name}. Выберите режим для новых задач:",)
@@ -171,6 +171,55 @@ def test_strangers_cannot_open_the_mode_menu_or_choose(tmp_path):
     assert not path.exists()
 
 
+def ask_status(bridge, user_id):
+    message = make_message(user_id, text="📊 Статус")
+
+    async def run():
+        async with bridge.http:
+            await bridge.ask_status(SimpleNamespace(message=message), None)
+    asyncio.run(run())
+    return message.reply_text.await_args_list
+
+
+@pytest.mark.parametrize(
+    ("user_id", "url", "secret", "mode"),
+    [
+        (111, "https://devin.example/hook", "fake-secret", "ultra"),
+        (444, "https://guest.example/hook", "guest-secret", "normal"),
+    ],
+)
+def test_status_button_asks_the_chat_own_webhook_and_keeps_the_button(user_id, url, secret, mode):
+    requests = []
+
+    def post(request):
+        requests.append((str(request.url), request.headers["X-Webhook-Secret"], json.loads(request.content)))
+        return httpx.Response(204)
+
+    [reply] = ask_status(make_bridge(post), user_id)
+    assert requests == [(url, secret, {
+        "source": "telegram", "kind": "status", "chat_id": user_id,
+        "message_id": 42, "from": "owner", "text": STATUS_REQUEST, "mode": mode,
+    })]
+    assert reply.args == ("⏳ Спросил статус, ответ придёт сюда",)
+    assert [[key.text for key in row] for row in reply.kwargs["reply_markup"].keyboard] == [["📊 Статус"]]
+    assert reply.kwargs["reply_markup"].is_persistent
+
+
+@pytest.mark.parametrize(
+    ("user_id", "reply"),
+    [(111, "❌ Не удалось запросить статус в Software Factory."), (444, "❌ Не удалось запросить статус.")],
+)
+def test_failed_status_request_is_reported(user_id, reply):
+    [call] = ask_status(make_bridge(lambda request: httpx.Response(500)), user_id)
+    assert call.args == (reply,)
+
+
+@pytest.mark.parametrize(("user_id", "reply"), [(333, "Нет доступа. Ваш Telegram ID: 333"), (555, GUEST_PENDING)])
+def test_status_is_not_asked_for_strangers_or_unconfigured_guests(user_id, reply):
+    [call] = ask_status(make_bridge(lambda request: pytest.fail("unexpected webhook")), user_id)
+    assert call.args == (reply,)
+
+
 @pytest.mark.parametrize("kind", ["text", "voice"])
 def test_unconfigured_guest_is_told_to_wait_and_nothing_leaves(kind):
     media, groq = make_voice("Собери APK")
@@ -191,7 +240,8 @@ def test_guest_replies_do_not_name_the_owner_setup():
             await bridge.handle_message(SimpleNamespace(message=message), None)
     asyncio.run(run())
     assert [call.args[0] for call in message.reply_text.await_args_list] == [
-        "Отправьте текст или голосовое сообщение — передам задачу. Режим выбирается командой /mode.",
+        "Отправьте текст или голосовое сообщение — передам задачу. "
+        "Режим выбирается командой /mode, кнопка «📊 Статус» показывает, что сейчас в работе.",
         "❌ Не удалось передать задачу.",
     ]
 
@@ -387,9 +437,12 @@ def test_document_metadata_and_failed_webhook():
         (
             "/start",
             "Отправьте текст или голосовое сообщение — передам задачу в Software Factory. "
-            "Режим выбирается командой /mode.",
+            "Режим выбирается командой /mode, кнопка «📊 Статус» показывает, что сейчас в работе.",
             False,
         ),
+        ("📊 Статус", "⏳ Спросил статус, ответ придёт сюда", "status"),
+        ("/status", "⏳ Спросил статус, ответ придёт сюда", "status"),
+        ("📊 Статус проекта?", "✅ Передал задачу", True),
         ("/mode", "Сейчас режим: Ультра. Выберите режим для новых задач:", False),
         ("🚀 Нормал", "Режим: Нормал. Новые задачи пойдут в нём.", False),
         ("🚀 Нормал и побыстрее", "✅ Передал задачу", True),
@@ -461,9 +514,10 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, tex
             server.shutdown()
             thread.join()
 
+    kind, sent = ("status", STATUS_REQUEST) if forwarded == "status" else ("text", text)
     expected = [("/hook", "fake-secret", {
-        "source": "telegram", "kind": "text", "chat_id": 111,
-        "message_id": 42, "from": "owner", "text": text, "mode": "ultra",
+        "source": "telegram", "kind": kind, "chat_id": 111,
+        "message_id": 42, "from": "owner", "text": sent, "mode": "ultra",
     })]
     assert received == (expected if forwarded else [])
     assert [(call["chat_id"], call["text"]) for call in telegram_calls] == [
