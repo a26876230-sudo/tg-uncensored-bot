@@ -14,6 +14,7 @@ from telegram_common import parse_owner_ids, split_text
 
 LOG = logging.getLogger(__name__)
 GUEST_PENDING = "⏳ Доступ ещё настраивается. Попробуйте позже."
+GUEST_NO_FILES = "📎 Файлы и фото пока не принимаются. Отправьте текст или голосовое сообщение."
 
 
 @dataclass(frozen=True)
@@ -140,6 +141,10 @@ class Bridge:
         if not message or not await self.authorized(message):
             return
         sender = message.from_user
+        # Вложение пересылается как file_id, а скачать его можно только с токеном бота, которого у гостя нет.
+        if sender.id in self.config.guests and (message.document or message.photo):
+            await message.reply_text(GUEST_NO_FILES)
+            return
         payload = {
             "source": "telegram",
             "kind": "text",

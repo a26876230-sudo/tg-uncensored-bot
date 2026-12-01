@@ -11,7 +11,7 @@ import pytest
 from telegram import Update
 from telegram.request import HTTPXRequest
 
-from bridge import GUEST_PENDING, Bridge, Config, Webhook, build_application
+from bridge import GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Webhook, build_application
 
 
 def make_message(user_id=111, **fields):
@@ -103,6 +103,14 @@ def test_guest_replies_do_not_name_the_owner_setup():
         "Отправьте текст или голосовое сообщение — передам задачу.",
         "❌ Не удалось передать задачу.",
     ]
+
+
+@pytest.mark.parametrize("field", ["document", "photo"])
+def test_guest_attachments_are_refused_instead_of_forwarded(field):
+    attachment = SimpleNamespace(file_id="file-id", file_name="task.txt")
+    message = make_message(444, caption="Смотри файл", **{field: [attachment] if field == "photo" else attachment})
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook")), message)
+    message.reply_text.assert_awaited_once_with(GUEST_NO_FILES)
 
 
 OWNER_ENV = {
