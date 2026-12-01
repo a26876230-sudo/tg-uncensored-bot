@@ -133,9 +133,10 @@ def make_guest_site(monkeypatch, sent):
 
 
 def test_guest_secret_cannot_double_as_telegram_secret(monkeypatch):
+    make_guest_site(monkeypatch, [])
     monkeypatch.setenv("BRIDGE_TELEGRAM_WEBHOOK_SECRET", "secret-444")
     with pytest.raises(ValueError, match="Guest secrets"):
-        make_guest_site(monkeypatch, [])
+        webhooks.create_application()
 
 
 def test_guest_reply_reaches_only_that_guests_chat(monkeypatch):
