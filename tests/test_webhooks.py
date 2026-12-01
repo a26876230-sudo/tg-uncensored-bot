@@ -316,3 +316,23 @@ def test_owner_file_secret_must_be_unique(monkeypatch, tmp_path, taken):
     monkeypatch.setenv("OWNER_FILE_SECRET", taken)
     with pytest.raises(ValueError, match="OWNER_FILE_SECRET"):
         webhooks.create_application()
+
+
+def test_expired_files_are_deleted_while_the_site_is_idle(monkeypatch, tmp_path):
+    async def run():
+        make_guest_site(monkeypatch, [], tmp_path)
+        app, _ = make_applications(monkeypatch, [])
+        files = webhooks.SiteFiles.from_env()
+        expired = files.private_path(444, files.save_private(444, b"old").rsplit("/", 1)[-1])
+        kept = files.private_path(444, files.save_private(444, b"new").rsplit("/", 1)[-1])
+        os.utime(expired, (1, 1))
+        events, results = asyncio.Queue(), asyncio.Queue()
+        task = asyncio.create_task(app({"type": "lifespan"}, events.get, results.put))
+        await events.put({"type": "lifespan.startup"})
+        assert await asyncio.wait_for(results.get(), timeout=3) == {"type": "lifespan.startup.complete"}
+        await asyncio.sleep(0)
+        assert not expired.exists() and kept.exists()
+        await events.put({"type": "lifespan.shutdown"})
+        await asyncio.wait_for(task, timeout=3)
+
+    asyncio.run(run())

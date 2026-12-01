@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -28,6 +29,7 @@ MAX_BODY_BYTES = 1024 * 1024
 MAX_TELEGRAM_FILE_BYTES = 50 * 1024 * 1024
 SEND_FILE_TIMEOUT = 120
 CHUNK_BYTES = 1024 * 1024
+EXPIRE_INTERVAL = 60 * 60
 MAX_QUEUED_UPDATES = 16
 
 
@@ -188,9 +190,17 @@ class TelegramWebhooks:
                 await send({"type": "http.response.body", "body": chunk, "more_body": True})
         await send({"type": "http.response.body"})
 
+    async def expire_files(self):
+        """Удаляет просроченные файлы и тогда, когда на сайт никто ничего не загружает."""
+        while True:
+            self.replies.files.expire()
+            await asyncio.sleep(EXPIRE_INTERVAL)
+
     async def lifespan(self, receive, send):
         await receive()
         async with AsyncExitStack() as stack:
+            if self.replies and self.replies.files:
+                stack.callback(asyncio.create_task(self.expire_files()).cancel)
             try:
                 for application, _ in self.routes.values():
                     if application.post_shutdown:
