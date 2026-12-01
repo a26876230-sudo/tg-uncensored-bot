@@ -179,6 +179,8 @@ def create_application():
     guest_secrets = {
         chat_id: webhook.secret.encode() for chat_id, webhook in bridge_config.guests.items() if webhook
     }
+    if any(compare_digest(secret, taken) for secret in guest_secrets.values() for taken in (nori_secret, bridge_secret)):
+        raise ValueError("Guest secrets must differ from Telegram webhook secrets")
     return TelegramWebhooks({
         "/telegram/nori": (bot.build_application(nori_config), nori_secret),
         "/telegram/bridge": (bridge_application, bridge_secret),
