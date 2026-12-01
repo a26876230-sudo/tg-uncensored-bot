@@ -250,9 +250,30 @@ def test_file_too_big_for_telegram_is_sent_as_an_expiring_link(monkeypatch, tmp_
     assert not list((tmp_path / "tmp").iterdir())
 
 
+def test_document_sized_reply_does_not_evict_stored_files(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setenv("SITE_FILES_MAX_BYTES", "16")
+
+    async def chunks():
+        yield b"1234"
+        yield b"5678"
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent, tmp_path) as http:
+            headers = {"X-Webhook-Secret": "secret-444"}
+            url = webhooks.SiteFiles.from_env().save_private(444, b"x" * 16)
+            assert (await http.post("/guest/444/file?name=a.txt", headers=headers, content=b"12345678")).status_code == 200
+            assert (await http.post("/guest/444/file?name=b.txt", headers=headers, content=chunks())).status_code == 200
+            assert (await http.get(url, headers=headers)).content == b"x" * 16
+
+    asyncio.run(run())
+    assert [endpoint for endpoint, *_ in sent] == ["sendDocument", "sendDocument"]
+
+
 def test_upload_larger_than_the_site_store_is_rejected(monkeypatch, tmp_path):
     sent = []
     monkeypatch.setenv("SITE_FILES_MAX_BYTES", "16")
+    monkeypatch.setattr(webhooks, "MAX_TELEGRAM_FILE_BYTES", 8)
 
     async def run():
         async with make_guest_site(monkeypatch, sent, tmp_path) as http:

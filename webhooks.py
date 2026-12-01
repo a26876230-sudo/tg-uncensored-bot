@@ -118,13 +118,15 @@ class ChatReplies:
         if not name:
             return HTTPStatus.BAD_REQUEST
         caption = query.get("caption", [None])[-1]
-        if self.files is None:
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        declared = int(declared) if declared.isdigit() else None
+        # Файл, который уйдёт документом, на диск не попадает и чужие ссылки не вытесняет.
+        if self.files is None or (declared is not None and declared <= MAX_TELEGRAM_FILE_BYTES):
             body = await read_body(receive, MAX_TELEGRAM_FILE_BYTES)
             if body is None:
                 return None
             return await self.deliver(self.send_document(chat_id, body, name, caption)) if body else HTTPStatus.BAD_REQUEST
-        declared = dict(scope["headers"]).get(b"content-length", b"")
-        if not self.files.make_room(int(declared) if declared.isdigit() else 0):
+        if declared and not self.files.make_room(declared):
             return HTTPStatus.REQUEST_ENTITY_TOO_LARGE
         upload = self.files.temporary()
         try:
@@ -135,7 +137,8 @@ class ChatReplies:
                 return HTTPStatus.BAD_REQUEST
             if size <= MAX_TELEGRAM_FILE_BYTES:
                 return await self.deliver(self.send_document(chat_id, upload.read_bytes(), name, caption))
-            self.files.make_room(0)
+            if not self.files.make_room(0):
+                return HTTPStatus.REQUEST_ENTITY_TOO_LARGE
             link = self.files.publish(upload, name)
             megabytes = size / 1024 / 1024
             note = f"📎 {name} ({megabytes:.0f} МБ) не помещается в Telegram. Ссылка действует 24 часа:\n{link}"
