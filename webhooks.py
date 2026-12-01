@@ -6,7 +6,7 @@ from contextlib import AsyncExitStack
 from hmac import compare_digest
 from http import HTTPStatus
 from pathlib import PurePosixPath
-from urllib.parse import parse_qs, quote, unquote
+from urllib.parse import parse_qs, quote
 
 from dotenv import load_dotenv
 from telegram import InputFile, Update
@@ -215,7 +215,8 @@ class TelegramWebhooks:
             if download and self.replies and self.replies.files:
                 if method != "GET":
                     return HTTPStatus.METHOD_NOT_ALLOWED
-                return self.replies.files.public_path(download[1], unquote(download[2])) or HTTPStatus.NOT_FOUND
+                # Путь уже раскодирован сервером: повторное раскодирование впустило бы «../».
+                return self.replies.files.public_path(download[1], download[2]) or HTTPStatus.NOT_FOUND
             if path not in self.routes:
                 return HTTPStatus.NOT_FOUND
             if method != "POST":

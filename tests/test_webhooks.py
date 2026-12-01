@@ -233,6 +233,10 @@ def test_file_too_big_for_telegram_is_sent_as_an_expiring_link(monkeypatch, tmp_
             assert download.content == b"x" * 9 and "attachment" in download.headers["content-disposition"]
             wrong_key = link.replace("/files/", "/files/" + "A" * 43 + "/x/").rsplit("/", 2)[0] + "/сборка.apk"
             assert (await http.get(wrong_key)).status_code == 404
+            (tmp_path / "secret.txt").write_text("outside the public store")
+            key = link.split("/")[4]
+            for name in ("..%252F..%252Fsecret.txt", "..%2F..%2Fsecret.txt", ".."):
+                assert (await http.get(f"/files/{key}/{name}")).status_code == 404, name
             stored = next((tmp_path / "public").rglob("сборка.apk"))
             os.utime(stored, (0, 0))
             assert (await http.get(link)).status_code == 404

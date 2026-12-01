@@ -69,6 +69,8 @@ class SiteFiles:
         return f"{self.base_url}/files/{key}/{quote(name)}"
 
     def public_path(self, key: str, name: str) -> Path | None:
+        if name != Path(name).name or name in (".", ".."):
+            return None
         return self.fresh(self.root / "public" / key / name)
 
     @staticmethod
