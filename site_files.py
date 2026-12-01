@@ -31,18 +31,25 @@ class SiteFiles:
     def stored(self) -> list[Path]:
         return sorted((path for path in self.root.rglob("*") if path.is_file()), key=lambda path: path.stat().st_mtime)
 
-    def make_room(self, size: int) -> bool:
-        """Удаляет просроченные файлы, затем самые старые, пока не поместится новый."""
-        if size > self.max_bytes:
-            return False
+    def expire(self):
         deadline = time.time() - TTL
-        files = [(path, path.stat()) for path in self.stored()]
-        total = sum(stat.st_size for _, stat in files)
-        for path, stat in files:
-            if stat.st_mtime < deadline or total + size > self.max_bytes:
+        for path in self.stored():
+            if path.stat().st_mtime < deadline:
                 path.unlink(missing_ok=True)
-                total -= stat.st_size
-        return True
+
+    def make_room(self, size: int) -> bool:
+        """Удаляет просроченные файлы, затем самые старые, пока не поместится новый.
+        Загрузки, которые ещё принимаются, занимают место, но не вытесняются."""
+        self.expire()
+        files = [(path, path.stat().st_size) for path in self.stored()]
+        total = sum(stored for _, stored in files)
+        for path, stored in files:
+            if total + size <= self.max_bytes:
+                break
+            if self.root / "tmp" not in path.parents:
+                path.unlink(missing_ok=True)
+                total -= stored
+        return total + size <= self.max_bytes
 
     def new_path(self, *parts: str) -> Path:
         path = self.root.joinpath(*parts)

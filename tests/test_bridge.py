@@ -180,6 +180,10 @@ def test_site_files_expire_and_oldest_are_evicted_to_fit(tmp_path):
     newest = files.save_private(555, b"123456").rsplit("/", 1)[-1]  # и удаляется, а затем вытесняется самый старый
     assert [path.name for path in files.stored()] == [newest]
     assert files.private_path(444, kept) is None and files.save_private(444, b"x" * 11) is None
+    upload = files.temporary()
+    upload.write_bytes(b"12345")                                    # загрузка в процессе не вытесняется
+    assert files.save_private(444, b"123456") is None and upload.exists()
+    assert files.save_private(444, b"12345") and [path.parent.name for path in files.stored()] == ["tmp", "444"]
 
 
 def load_config(monkeypatch, **env):
