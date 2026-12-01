@@ -7,13 +7,15 @@ from pathlib import Path
 import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
-from telegram import Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
+from telegram import (
+    InlineKeyboardButton, InlineKeyboardMarkup, Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update,
+)
 from telegram.constants import ChatType
 from telegram.error import TelegramError
-from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from site_files import SiteFiles
-from telegram_common import parse_owner_ids, split_text
+from telegram_common import MERGE_BUTTON, MERGE_PREFIX, merge_callback, merge_target, parse_owner_ids, split_text
 
 
 LOG = logging.getLogger(__name__)
@@ -29,6 +31,9 @@ MODE_NAMES = {"normal": "Нормал", "ultra": "Ультра"}
 OWNER_DEFAULT_MODE = "ultra"
 GUEST_DEFAULT_MODE = "normal"
 MODE_NOT_SAVED = " ⚠️ Сохранить выбор не удалось: после перезапуска моста выберите режим снова."
+MERGE_FORBIDDEN = "Мержить может только владелец."
+MERGE_SENT = "✅ Передал на мерж: {url}"
+MERGE_FAILED = "❌ Не удалось передать мерж в Software Factory. Попробуйте ещё раз."
 
 
 @dataclass(frozen=True)
@@ -129,6 +134,10 @@ class Modes:
             LOG.warning("Не удалось сохранить режимы: %s", type(exc).__name__)
             return False
         return True
+
+
+def merge_keyboard(pr_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton(MERGE_BUTTON, callback_data=merge_callback(pr_url))]])
 
 
 class Bridge:
@@ -246,6 +255,49 @@ class Bridge:
             return None
         return {"url": url, "file_name": name}
 
+    async def confirm_merge(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Кнопка «Смержить» под ссылкой на PR: мост сам не мержит, а передаёт
+        подтверждение владельца в Software Factory, как текстовую задачу."""
+        query = update.callback_query
+        message = query.message
+        user = query.from_user
+        if (
+            message is None or message.chat.type != ChatType.PRIVATE
+            or user.id not in self.config.owner_ids or message.chat.id != user.id
+        ):
+            await query.answer(MERGE_FORBIDDEN, show_alert=True)
+            return
+        url = merge_target(query.data)
+        if url is None:
+            await query.answer()
+            return
+        # Кнопка убирается до отправки, чтобы повторное нажатие не запросило мерж дважды:
+        # у второго нажатия убрать уже нечего, и Telegram отвечает ошибкой.
+        try:
+            await query.edit_message_reply_markup(reply_markup=None)
+        except TelegramError:
+            await query.answer()
+            return
+        payload = {
+            "source": "telegram",
+            "kind": "merge",
+            "chat_id": message.chat.id,
+            "message_id": message.message_id,
+            "from": user.username or user.full_name,
+            "text": f"Мержь {url} (подтверждено кнопкой в Telegram)",
+            "pr_url": url,
+            "mode": self.mode(user.id),
+        }
+        try:
+            await self.forward(self.webhook_for(user.id), payload)
+        except httpx.HTTPError as exc:
+            LOG.warning("Не удалось передать мерж: %s", type(exc).__name__)
+            await query.edit_message_reply_markup(reply_markup=merge_keyboard(url))
+            await query.answer(MERGE_FAILED, show_alert=True)
+            return
+        await query.answer()
+        await message.reply_text(MERGE_SENT.format(url=url), do_quote=True, disable_web_page_preview=True)
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message or not await self.authorized(message):
@@ -317,6 +369,7 @@ def build_application(config: Config) -> Application:
     application.add_handler(MessageHandler(
         filters.UpdateType.MESSAGE & filters.Text(list(MODE_BUTTONS)), bridge.choose_mode,
     ))
+    application.add_handler(CallbackQueryHandler(bridge.confirm_merge, pattern=f"^{MERGE_PREFIX}"))
     application.add_handler(MessageHandler(filters.UpdateType.MESSAGE, bridge.handle_message))
     application.add_error_handler(log_error)
     return application
@@ -330,7 +383,7 @@ def main():
         config = Config.from_env()
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
-    build_application(config).run_polling(allowed_updates=[Update.MESSAGE])
+    build_application(config).run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":

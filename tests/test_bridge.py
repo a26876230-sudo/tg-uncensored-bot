@@ -13,8 +13,10 @@ from telegram.request import HTTPXRequest
 
 from site_files import SiteFiles
 from bridge import (
-    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Modes, Webhook, build_application,
+    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, Bridge, Config, Modes, Webhook,
+    build_application,
 )
+from telegram_common import merge_callback
 
 
 def make_message(user_id=111, **fields):
@@ -467,3 +469,100 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, tex
     assert [(call["chat_id"], call["text"]) for call in telegram_calls] == [
         (111, reply),
     ]
+
+
+PR_URL = "https://github.com/a26876230-sudo/tg-uncensored-bot/pull/29"
+
+
+def press_merge(monkeypatch, tmp_path, user_id=111, webhook_status=204, data=None, markup_error=False):
+    """Нажимает кнопку «Смержить» через настоящее приложение и возвращает
+    ушедшие вебхуки и вызовы Telegram API."""
+    monkeypatch.setenv("BRIDGE_MODES_FILE", str(tmp_path / "modes.json"))
+    received, calls = [], []
+
+    class Webhook(BaseHTTPRequestHandler):
+        def do_POST(self):
+            payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            received.append((self.path, self.headers["X-Webhook-Secret"], payload))
+            self.send_response(webhook_status)
+            self.end_headers()
+
+    bot = {"id": 123, "is_bot": True, "first_name": "Bridge", "username": "bridge_bot"}
+    message = {"message_id": 77, "date": 1, "chat": {"id": user_id, "type": "private"}, "from": bot, "text": "PR готов"}
+
+    async def telegram_api(self, url, method, request_data=None, **kwargs):
+        endpoint = url.rsplit("/", 1)[-1]
+        if endpoint == "getMe":
+            return 200, json.dumps({"ok": True, "result": bot}).encode()
+        calls.append((endpoint, request_data.parameters))
+        if endpoint == "editMessageReplyMarkup" and markup_error:
+            return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}).encode()
+        result = True if endpoint == "answerCallbackQuery" else message
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", telegram_api)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Webhook) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+
+        async def run():
+            config = Config("123:fake", "fake", (111,), f"http://127.0.0.1:{server.server_port}/hook", "fake-secret", GUESTS)
+            application = build_application(config)
+            try:
+                async with application:
+                    update = Update.de_json({"update_id": 1, "callback_query": {
+                        "id": "cb1", "chat_instance": "ci",
+                        "from": {"id": user_id, "is_bot": False, "first_name": "Owner", "username": "owner"},
+                        "message": message, "data": data or merge_callback(PR_URL),
+                    }}, application.bot)
+                    await application.process_update(update)
+            finally:
+                await application.post_shutdown(application)
+
+        try:
+            asyncio.run(run())
+        finally:
+            server.shutdown()
+            thread.join()
+    return received, calls
+
+
+def test_merge_button_hands_owner_confirmation_to_software_factory(monkeypatch, tmp_path):
+    received, calls = press_merge(monkeypatch, tmp_path)
+    assert received == [("/hook", "fake-secret", {
+        "source": "telegram", "kind": "merge", "chat_id": 111, "message_id": 77, "from": "owner",
+        "text": f"Мержь {PR_URL} (подтверждено кнопкой в Telegram)", "pr_url": PR_URL, "mode": "ultra",
+    })]
+    assert [endpoint for endpoint, _ in calls] == ["editMessageReplyMarkup", "answerCallbackQuery", "sendMessage"]
+    assert "reply_markup" not in calls[0][1]
+    assert calls[2][1]["text"] == f"✅ Передал на мерж: {PR_URL}"
+    assert calls[2][1]["reply_parameters"]["message_id"] == 77
+
+
+def test_failed_merge_hand_off_brings_the_button_back(monkeypatch, tmp_path):
+    received, calls = press_merge(monkeypatch, tmp_path, webhook_status=500)
+    assert len(received) == 1
+    assert [endpoint for endpoint, _ in calls] == ["editMessageReplyMarkup", "editMessageReplyMarkup", "answerCallbackQuery"]
+    assert calls[1][1]["reply_markup"] == {"inline_keyboard": [[
+        {"text": "✅ Смержить", "callback_data": merge_callback(PR_URL)},
+    ]]}
+    assert calls[2][1]["text"] == MERGE_FAILED and calls[2][1]["show_alert"] is True
+
+
+def test_second_press_after_the_button_is_gone_merges_nothing(monkeypatch, tmp_path):
+    received, calls = press_merge(monkeypatch, tmp_path, markup_error=True)
+    assert received == []
+    assert [endpoint for endpoint, _ in calls] == ["editMessageReplyMarkup", "answerCallbackQuery"]
+
+
+@pytest.mark.parametrize("user_id", [444, 333])
+def test_only_the_owner_can_press_merge(monkeypatch, tmp_path, user_id):
+    received, calls = press_merge(monkeypatch, tmp_path, user_id=user_id)
+    assert received == []
+    assert calls == [("answerCallbackQuery", {"callback_query_id": "cb1", "text": MERGE_FORBIDDEN, "show_alert": True})]
+
+
+def test_malformed_merge_button_is_ignored(monkeypatch, tmp_path):
+    received, calls = press_merge(monkeypatch, tmp_path, data="merge:not a pr")
+    assert received == []
+    assert calls == [("answerCallbackQuery", {"callback_query_id": "cb1"})]

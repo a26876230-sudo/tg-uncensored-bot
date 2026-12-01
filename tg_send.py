@@ -1,4 +1,5 @@
 import argparse
+import json
 import os
 import sys
 from pathlib import Path
@@ -6,7 +7,7 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-from telegram_common import parse_owner_ids, split_text
+from telegram_common import MERGE_BUTTON, merge_callback, parse_owner_ids, split_text
 
 
 MAX_FILE_SIZE = 50 * 1024 * 1024
@@ -58,9 +59,12 @@ def main():
     content.add_argument("--text", help="Текст сообщения.")
     content.add_argument("--file", type=Path, help="Путь к файлу; больше 50 МБ уходит ссылкой через сайт моста.")
     parser.add_argument("--caption", help="Подпись к файлу.")
+    parser.add_argument("--merge", metavar="PR_URL", help="Добавить к тексту кнопку «Смержить» для этого PR на GitHub.")
     args = parser.parse_args()
     if args.caption is not None and args.file is None:
         parser.error("--caption требует --file")
+    if args.merge is not None and args.text is None:
+        parser.error("--merge требует --text")
     if args.text is not None and not args.text.strip():
         parser.error("--text не должен быть пустым")
 
@@ -90,8 +94,14 @@ def main():
                 with args.file.open("rb") as file:
                     send(token, "sendDocument", data, files={"document": (args.file.name, file)})
         else:
-            for chunk in split_text(args.text):
-                send(token, "sendMessage", {"chat_id": chat_id, "text": chunk})
+            # Неверная ссылка на PR не должна оставить в чате текст без кнопки.
+            button = {"text": MERGE_BUTTON, "callback_data": merge_callback(args.merge)} if args.merge else None
+            chunks = list(split_text(args.text))
+            for index, chunk in enumerate(chunks, 1):
+                data = {"chat_id": chat_id, "text": chunk}
+                if button and index == len(chunks):
+                    data["reply_markup"] = json.dumps({"inline_keyboard": [[button]]})
+                send(token, "sendMessage", data)
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         return 1
