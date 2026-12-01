@@ -474,7 +474,7 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, tex
 PR_URL = "https://github.com/a26876230-sudo/tg-uncensored-bot/pull/29"
 
 
-def press_merge(monkeypatch, tmp_path, user_id=111, webhook_status=204, data=None, markup_error=False):
+def press_merge(monkeypatch, tmp_path, user_id=111, webhook_status=204, data=None, markup_error=False, answer_error=False):
     """Нажимает кнопку «Смержить» через настоящее приложение и возвращает
     ушедшие вебхуки и вызовы Telegram API."""
     monkeypatch.setenv("BRIDGE_MODES_FILE", str(tmp_path / "modes.json"))
@@ -497,6 +497,8 @@ def press_merge(monkeypatch, tmp_path, user_id=111, webhook_status=204, data=Non
         calls.append((endpoint, request_data.parameters))
         if endpoint == "editMessageReplyMarkup" and markup_error:
             return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: message is not modified"}).encode()
+        if endpoint == "answerCallbackQuery" and answer_error:
+            return 400, json.dumps({"ok": False, "error_code": 400, "description": "Bad Request: query is too old"}).encode()
         result = True if endpoint == "answerCallbackQuery" else message
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
@@ -537,6 +539,13 @@ def test_merge_button_hands_owner_confirmation_to_software_factory(monkeypatch, 
     assert "reply_markup" not in calls[0][1]
     assert calls[2][1]["text"] == f"✅ Передал на мерж: {PR_URL}"
     assert calls[2][1]["reply_parameters"]["message_id"] == 77
+
+
+def test_expired_tap_still_hands_the_merge_off(monkeypatch, tmp_path):
+    received, calls = press_merge(monkeypatch, tmp_path, answer_error=True)
+    assert len(received) == 1
+    assert [endpoint for endpoint, _ in calls] == ["editMessageReplyMarkup", "answerCallbackQuery", "sendMessage"]
+    assert calls[2][1]["text"] == f"✅ Передал на мерж: {PR_URL}"
 
 
 def test_failed_merge_hand_off_brings_the_button_back(monkeypatch, tmp_path):

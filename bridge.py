@@ -1,3 +1,4 @@
+import contextlib
 import json
 import logging
 import os
@@ -278,9 +279,10 @@ class Bridge:
         except TelegramError:
             await query.answer()
             return
-        # Нажатие подтверждается сразу: пока вебхук отвечает, Telegram может счесть
-        # его устаревшим, поэтому итог приходит сообщением в чат.
-        await query.answer()
+        # Нажатие подтверждается сразу, а итог приходит сообщением в чат: устаревшее
+        # нажатие Telegram подтвердить не даст, но мерж всё равно нужно передать.
+        with contextlib.suppress(TelegramError):
+            await query.answer()
         payload = {
             "source": "telegram",
             "kind": "merge",
