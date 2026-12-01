@@ -33,7 +33,7 @@ def parse_guests(owner_ids: tuple[int, ...], owner: Webhook) -> dict[int, Webhoo
     if not ids or any(user_id <= 0 for user_id in ids):
         raise ValueError("TELEGRAM_GUEST_IDS должен содержать числовые ID через запятую.")
     guests = {}
-    for user_id in ids:
+    for user_id in dict.fromkeys(ids):
         if user_id in owner_ids:
             raise ValueError(f"ID {user_id} указан и в TELEGRAM_OWNER_ID, и в TELEGRAM_GUEST_IDS.")
         url = os.environ.get(f"DEVIN_GUEST_WEBHOOK_URL_{user_id}", "").strip()

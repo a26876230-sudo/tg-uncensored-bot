@@ -122,7 +122,7 @@ def load_config(monkeypatch, **env):
 def test_guests_are_read_from_env(monkeypatch):
     assert load_config(monkeypatch).guests == {}
     config = load_config(
-        monkeypatch, TELEGRAM_GUEST_IDS="444, 555",
+        monkeypatch, TELEGRAM_GUEST_IDS="444, 555, 444",
         DEVIN_GUEST_WEBHOOK_URL_444="https://guest.example/hook",
         DEVIN_GUEST_WEBHOOK_SECRET_444="guest-secret",
     )
