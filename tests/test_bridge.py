@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ import pytest
 from telegram import Update
 from telegram.request import HTTPXRequest
 
-from bridge import Bridge, Config, build_application
+from bridge import GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Webhook, build_application
 
 
 def make_message(user_id=111, **fields):
@@ -22,8 +23,11 @@ def make_message(user_id=111, **fields):
     )
 
 
+GUESTS = {444: Webhook("https://guest.example/hook", "guest-secret"), 555: None}
+
+
 def make_bridge(transport, groq=None):
-    config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret")
+    config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret", GUESTS)
     return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)))
 
 
@@ -40,6 +44,127 @@ def test_unauthorized_never_forwards_or_downloads():
     route(make_bridge(lambda request: pytest.fail("unexpected webhook")), message)
     media.get_file.assert_not_awaited()
     message.reply_text.assert_awaited_once_with("Нет доступа. Ваш Telegram ID: 333")
+
+
+def make_voice(transcript):
+    file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(b"audio")))
+    media = SimpleNamespace(get_file=AsyncMock(return_value=file))
+    create = AsyncMock(return_value=SimpleNamespace(text=transcript))
+    groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
+    return media, groq
+
+
+@pytest.mark.parametrize(
+    ("user_id", "url", "secret"),
+    [
+        (111, "https://devin.example/hook", "fake-secret"),
+        (444, "https://guest.example/hook", "guest-secret"),
+    ],
+)
+@pytest.mark.parametrize("kind", ["text", "voice"])
+def test_owner_and_guest_reach_only_their_own_webhook(user_id, url, secret, kind):
+    media, groq = make_voice("Собери APK")
+    fields = {"voice": media} if kind == "voice" else {"text": "Собери APK"}
+    message = make_message(user_id, **fields)
+    requests = []
+
+    def post(request):
+        requests.append((str(request.url), request.headers["X-Webhook-Secret"], json.loads(request.content)))
+        return httpx.Response(204)
+
+    route(make_bridge(post, groq), message)
+    assert requests == [(url, secret, {
+        "source": "telegram", "kind": kind, "chat_id": user_id,
+        "message_id": 42, "from": "owner", "text": "Собери APK",
+    })]
+    assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+
+
+@pytest.mark.parametrize("kind", ["text", "voice"])
+def test_unconfigured_guest_is_told_to_wait_and_nothing_leaves(kind):
+    media, groq = make_voice("Собери APK")
+    fields = {"voice": media} if kind == "voice" else {"text": "Собери APK"}
+    message = make_message(555, **fields)
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook"), groq), message)
+    media.get_file.assert_not_awaited()
+    message.reply_text.assert_awaited_once_with(GUEST_PENDING)
+
+
+def test_guest_replies_do_not_name_the_owner_setup():
+    message = make_message(444, text="Собери APK")
+    bridge = make_bridge(lambda request: httpx.Response(403))
+
+    async def run():
+        async with bridge.http:
+            await bridge.start(SimpleNamespace(message=message), None)
+            await bridge.handle_message(SimpleNamespace(message=message), None)
+    asyncio.run(run())
+    assert [call.args[0] for call in message.reply_text.await_args_list] == [
+        "Отправьте текст или голосовое сообщение — передам задачу.",
+        "❌ Не удалось передать задачу.",
+    ]
+
+
+@pytest.mark.parametrize("field", ["document", "photo"])
+def test_guest_attachments_are_refused_instead_of_forwarded(field):
+    attachment = SimpleNamespace(file_id="file-id", file_name="task.txt")
+    message = make_message(444, caption="Смотри файл", **{field: [attachment] if field == "photo" else attachment})
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook")), message)
+    message.reply_text.assert_awaited_once_with(GUEST_NO_FILES)
+
+
+OWNER_ENV = {
+    "TELEGRAM_BOT_TOKEN": "123:fake", "GROQ_API_KEY": "fake", "TELEGRAM_OWNER_ID": "111",
+    "DEVIN_WEBHOOK_URL": "https://devin.example/hook", "DEVIN_WEBHOOK_SECRET": "fake-secret",
+}
+
+
+def load_config(monkeypatch, **env):
+    for name in [key for key in os.environ if "GUEST" in key]:
+        monkeypatch.delenv(name)
+    for name, value in (OWNER_ENV | env).items():
+        monkeypatch.setenv(name, value)
+    return Config.from_env()
+
+
+def test_guests_are_read_from_env(monkeypatch):
+    assert load_config(monkeypatch).guests == {}
+    config = load_config(
+        monkeypatch, TELEGRAM_GUEST_IDS="444, 555, 444",
+        DEVIN_GUEST_WEBHOOK_URL_444="https://guest.example/hook",
+        DEVIN_GUEST_WEBHOOK_SECRET_444="guest-secret",
+    )
+    assert config.guests == GUESTS
+    assert (config.webhook_url, config.webhook_secret) == ("https://devin.example/hook", "fake-secret")
+
+
+@pytest.mark.parametrize(
+    "env",
+    [
+        {"TELEGRAM_GUEST_IDS": "abc"},
+        {"TELEGRAM_GUEST_IDS": "111"},
+        {"TELEGRAM_GUEST_IDS": "444", "DEVIN_GUEST_WEBHOOK_URL_444": "https://devin.example/hook"},
+        {
+            "TELEGRAM_GUEST_IDS": "444", "DEVIN_GUEST_WEBHOOK_URL_444": "https://guest.example/hook",
+            "DEVIN_GUEST_WEBHOOK_SECRET_444": "fake-secret",
+        },
+        {
+            "TELEGRAM_GUEST_IDS": "444,555", "DEVIN_GUEST_WEBHOOK_URL_444": "https://guest.example/hook",
+            "DEVIN_GUEST_WEBHOOK_SECRET_444": "same", "DEVIN_GUEST_WEBHOOK_URL_555": "https://other.example/hook",
+            "DEVIN_GUEST_WEBHOOK_SECRET_555": "same",
+        },
+    ],
+)
+def test_guest_config_that_could_reach_the_owner_is_rejected(monkeypatch, env):
+    with pytest.raises(ValueError):
+        load_config(monkeypatch, **env)
+
+
+def test_guest_with_only_url_or_only_secret_stays_unconfigured(monkeypatch):
+    config = load_config(
+        monkeypatch, TELEGRAM_GUEST_IDS="444", DEVIN_GUEST_WEBHOOK_URL_444="https://guest.example/hook",
+    )
+    assert config.guests == {444: None}
 
 
 def test_groups_are_ignored_even_for_owner():
