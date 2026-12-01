@@ -138,7 +138,7 @@ def test_mode_choice_of_one_chat_does_not_change_another(tmp_path):
     assert forwarded == ["ultra", "normal", "ultra"]
 
 
-@pytest.mark.parametrize("content", ["not json", '["ultra"]', '{"444": "turbo"}'])
+@pytest.mark.parametrize("content", ["not json", '["ultra"]', '{"444": "turbo"}', '{"444": ["ultra"]}', '{"444": {}}'])
 def test_unreadable_mode_file_falls_back_to_defaults(tmp_path, content):
     path = tmp_path / "modes.json"
     path.write_text(content)

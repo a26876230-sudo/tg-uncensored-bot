@@ -105,7 +105,7 @@ class Modes:
             LOG.warning("Не удалось прочитать режимы: %s", type(exc).__name__)
             return
         if isinstance(stored, dict):
-            self.chosen = {chat: mode for chat, mode in stored.items() if mode in MODE_NAMES}
+            self.chosen = {chat: mode for chat, mode in stored.items() if isinstance(mode, str) and mode in MODE_NAMES}
 
     @classmethod
     def from_env(cls):
