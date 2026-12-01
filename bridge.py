@@ -1,11 +1,13 @@
+import json
 import logging
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
-from telegram import Message, Update
+from telegram import Message, ReplyKeyboardMarkup, ReplyKeyboardRemove, Update
 from telegram.constants import ChatType
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
@@ -21,6 +23,11 @@ GUEST_FILE_TOO_BIG = "📎 Файл слишком большой: приним�
 GUEST_FILE_FAILED = "❌ Не удалось получить файл. Попробуйте отправить его ещё раз."
 # Больше Telegram не отдаёт боту через getFile.
 MAX_GUEST_FILE_BYTES = 20 * 1024 * 1024
+# Режим, в котором бот запускает рабочие сессии: подпись кнопки меню -> значение в вебхуке.
+MODE_BUTTONS = {"🚀 Нормал": "normal", "⚡ Ультра": "ultra"}
+MODE_NAMES = {"normal": "Нормал", "ultra": "Ультра"}
+OWNER_DEFAULT_MODE = "ultra"
+GUEST_DEFAULT_MODE = "normal"
 
 
 @dataclass(frozen=True)
@@ -81,13 +88,56 @@ class Config:
         return cls(token, groq_key, owner_ids, webhook_url, webhook_secret, guests)
 
 
+class Modes:
+    """Выбранный режим каждого чата. Хранится в файле, потому что сайт с
+    вебхуками засыпает и перезапускается между сообщениями."""
+
+    def __init__(self, path: Path | None = None):
+        self.path = path
+        self.chosen: dict[str, str] = {}
+        if path is None:
+            return
+        try:
+            stored = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            LOG.warning("Не удалось прочитать режимы: %s", type(exc).__name__)
+            return
+        if isinstance(stored, dict):
+            self.chosen = {chat: mode for chat, mode in stored.items() if mode in MODE_NAMES}
+
+    @classmethod
+    def from_env(cls):
+        return cls(Path(os.environ.get("BRIDGE_MODES_FILE", "").strip() or ".bridge-modes.json"))
+
+    def get(self, chat_id: int, default: str) -> str:
+        return self.chosen.get(str(chat_id), default)
+
+    def set(self, chat_id: int, mode: str):
+        self.chosen[str(chat_id)] = mode
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            draft = self.path.with_name(self.path.name + ".tmp")
+            draft.write_text(json.dumps(self.chosen))
+            draft.replace(self.path)
+        except OSError as exc:
+            LOG.warning("Не удалось сохранить режимы: %s", type(exc).__name__)
+
+
 class Bridge:
-    def __init__(self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient, files: SiteFiles | None = None):
+    def __init__(
+        self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient,
+        files: SiteFiles | None = None, modes: Modes | None = None,
+    ):
         self.config = config
         self.groq = groq
         self.http = http
         # Без сайта с вебхуками гостю неоткуда скачать файл, и вложения не принимаются.
         self.files = files
+        self.modes = modes or Modes()
 
     async def authorized(self, message: Message) -> bool:
         user = message.from_user
@@ -116,7 +166,29 @@ class Bridge:
             LOG.info("Команда /start от %s: в вебхук не пересылается", update.message.from_user.id)
             destination = self.destination(update.message.from_user.id)
             await update.message.reply_text(
-                f"Отправьте текст или голосовое сообщение — передам задачу{destination}."
+                f"Отправьте текст или голосовое сообщение — передам задачу{destination}. "
+                "Режим выбирается командой /mode."
+            )
+
+    def mode(self, user_id: int) -> str:
+        default = OWNER_DEFAULT_MODE if user_id in self.config.owner_ids else GUEST_DEFAULT_MODE
+        return self.modes.get(user_id, default)
+
+    async def show_modes(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.message and await self.authorized(update.message):
+            current = MODE_NAMES[self.mode(update.message.from_user.id)]
+            await update.message.reply_text(
+                f"Сейчас режим: {current}. Выберите режим для новых задач:",
+                reply_markup=ReplyKeyboardMarkup([list(MODE_BUTTONS)], resize_keyboard=True, one_time_keyboard=True),
+            )
+
+    async def choose_mode(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if update.message and await self.authorized(update.message):
+            mode = MODE_BUTTONS[update.message.text]
+            self.modes.set(update.message.from_user.id, mode)
+            LOG.info("Чат %s выбрал режим %s", update.message.from_user.id, mode)
+            await update.message.reply_text(
+                f"Режим: {MODE_NAMES[mode]}. Новые задачи пойдут в нём.", reply_markup=ReplyKeyboardRemove(),
             )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -181,6 +253,7 @@ class Bridge:
             "message_id": message.message_id,
             "from": sender.username or sender.full_name,
             "text": message.text or message.caption or "",
+            "mode": self.mode(sender.id),
         }
         if message.document or message.photo:
             media = message.document or message.photo[-1]
@@ -223,7 +296,7 @@ class Bridge:
 def build_application(config: Config) -> Application:
     groq = AsyncGroq(api_key=config.groq_key, timeout=60)
     http = httpx.AsyncClient(timeout=15)
-    bridge = Bridge(config, groq, http, SiteFiles.from_env())
+    bridge = Bridge(config, groq, http, SiteFiles.from_env(), Modes.from_env())
 
     async def shutdown(application: Application):
         await groq.close()
@@ -235,6 +308,10 @@ def build_application(config: Config) -> Application:
     application = Application.builder().token(config.token).post_shutdown(shutdown).build()
     application.add_handler(CommandHandler("start", bridge.start, filters.UpdateType.MESSAGE))
     application.add_handler(CommandHandler("id", bridge.show_id, filters.UpdateType.MESSAGE))
+    application.add_handler(CommandHandler("mode", bridge.show_modes, filters.UpdateType.MESSAGE))
+    application.add_handler(MessageHandler(
+        filters.UpdateType.MESSAGE & filters.Text(list(MODE_BUTTONS)), bridge.choose_mode,
+    ))
     application.add_handler(MessageHandler(filters.UpdateType.MESSAGE, bridge.handle_message))
     application.add_error_handler(log_error)
     return application
