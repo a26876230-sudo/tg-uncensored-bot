@@ -32,12 +32,31 @@ def send(token: str, method: str, data: dict, files: dict | None = None):
         raise RuntimeError(f"Telegram отклонил {method} (HTTP {response.status_code}).{hint}")
 
 
+def send_link(site: str, secret: str, chat_id: int, path: Path, caption: str | None):
+    """Файл больше лимита Telegram уходит на сайт моста, а тот присылает в чат ссылку."""
+    params = {"name": path.name} | ({"caption": caption} if caption is not None else {})
+    try:
+        with path.open("rb") as file:
+            response = requests.post(
+                f"{site.rstrip('/')}/owner/{chat_id}/file",
+                params=params,
+                headers={"X-Webhook-Secret": secret},
+                data=file,
+                timeout=(10, 600),
+                allow_redirects=False,
+            )
+    except requests.RequestException:
+        raise RuntimeError("Не удалось загрузить файл на сайт моста.") from None
+    if response.status_code != 200:
+        raise RuntimeError(f"Сайт моста отклонил файл (HTTP {response.status_code}).")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Отправить сообщение или файл в Telegram.")
     parser.add_argument("--chat", type=int, help="ID чата (по умолчанию первый TELEGRAM_OWNER_ID).")
     content = parser.add_mutually_exclusive_group(required=True)
     content.add_argument("--text", help="Текст сообщения.")
-    content.add_argument("--file", type=Path, help="Путь к файлу до 50 МБ.")
+    content.add_argument("--file", type=Path, help="Путь к файлу; больше 50 МБ уходит ссылкой через сайт моста.")
     parser.add_argument("--caption", help="Подпись к файлу.")
     args = parser.parse_args()
     if args.caption is not None and args.file is None:
@@ -59,9 +78,17 @@ def main():
             if args.caption is not None:
                 data["caption"] = args.caption
             if args.file.stat().st_size > MAX_FILE_SIZE:
-                raise ValueError("Лимит отправки файла через Telegram Bot API — 50 МБ.")
-            with args.file.open("rb") as file:
-                send(token, "sendDocument", data, files={"document": (args.file.name, file)})
+                site = os.environ.get("BRIDGE_SITE_URL", "").strip()
+                secret = os.environ.get("OWNER_FILE_SECRET", "").strip()
+                if not (site and secret):
+                    raise ValueError(
+                        "Лимит отправки файла через Telegram Bot API — 50 МБ. Чтобы отправить файл "
+                        "ссылкой, задайте BRIDGE_SITE_URL и OWNER_FILE_SECRET."
+                    )
+                send_link(site, secret, chat_id, args.file, args.caption)
+            else:
+                with args.file.open("rb") as file:
+                    send(token, "sendDocument", data, files={"document": (args.file.name, file)})
         else:
             for chunk in split_text(args.text):
                 send(token, "sendMessage", {"chat_id": chat_id, "text": chunk})

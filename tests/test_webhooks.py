@@ -1,3 +1,4 @@
+import os
 import asyncio
 import json
 
@@ -109,7 +110,7 @@ def test_webhook_requires_valid_distinct_secrets(monkeypatch, secret):
         webhooks.create_application()
 
 
-def make_guest_site(monkeypatch, sent):
+def make_guest_site(monkeypatch, sent, files=None):
     async def fake_telegram(self, url, method, request_data=None, **kwargs):
         endpoint = url.rsplit("/", 1)[-1]
         assert endpoint in ("sendMessage", "sendDocument")
@@ -119,6 +120,9 @@ def make_guest_site(monkeypatch, sent):
         result = {"message_id": 1, "date": 1, "chat": {"id": 1, "type": "private"}}
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
+    site = {"SITE_PUBLIC_URL": "http://test/", "SITE_FILES_DIR": str(files), "OWNER_FILE_SECRET": "secret-owner"}
+    for key, value in (site if files else {}).items():
+        monkeypatch.setenv(key, value)
     for key, value in {
         "TELEGRAM_GUEST_IDS": "444,555,666",
         "DEVIN_GUEST_WEBHOOK_URL_444": "https://guest-444.invalid",
@@ -189,7 +193,7 @@ def test_guest_secret_cannot_send_to_any_other_chat(monkeypatch, chat_id, secret
 
 def test_guest_reply_rejects_bad_requests_without_sending(monkeypatch):
     sent = []
-    monkeypatch.setattr(webhooks, "MAX_FILE_BYTES", 8)
+    monkeypatch.setattr(webhooks, "MAX_TELEGRAM_FILE_BYTES", 8)
 
     async def run():
         async with make_guest_site(monkeypatch, sent) as http:
@@ -203,3 +207,87 @@ def test_guest_reply_rejects_bad_requests_without_sending(monkeypatch):
 
     asyncio.run(run())
     assert sent == []
+
+
+def test_file_too_big_for_telegram_is_sent_as_an_expiring_link(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setattr(webhooks, "MAX_TELEGRAM_FILE_BYTES", 8)
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent, tmp_path) as http:
+            guest, owner = {"X-Webhook-Secret": "secret-444"}, {"X-Webhook-Secret": "secret-owner"}
+            small = await http.post("/guest/444/file?name=a.txt", headers=guest, content=b"12345678")
+            big = await http.post("/guest/444/file", headers=guest, content=b"x" * 9, params={"name": "сборка.apk"})
+            mine = await http.post("/owner/111/file?name=app.apk&caption=APK", headers=owner, content=b"y" * 9)
+            assert [small.status_code, big.status_code, mine.status_code] == [200, 200, 200]
+            # Секрет действует только для своего чата и своей роли.
+            for path, headers in [
+                ("/owner/111/file?name=a", guest), ("/guest/444/file?name=a", owner), ("/owner/444/file?name=a", owner),
+            ]:
+                assert (await http.post(path, headers=headers, content=b"z" * 9)).status_code == 403
+            assert (await http.post("/owner/111/reply", headers=owner, json={"text": "x"})).status_code == 404
+
+            link = sent[1][2]["text"].rsplit("\n", 1)[-1]
+            assert link.startswith("http://test/files/") and "%D1%81" in link
+            download = await http.get(link)
+            assert download.content == b"x" * 9 and "attachment" in download.headers["content-disposition"]
+            wrong_key = link.replace("/files/", "/files/" + "A" * 43 + "/x/").rsplit("/", 2)[0] + "/сборка.apk"
+            assert (await http.get(wrong_key)).status_code == 404
+            stored = next((tmp_path / "public").rglob("сборка.apk"))
+            os.utime(stored, (0, 0))
+            assert (await http.get(link)).status_code == 404
+
+    asyncio.run(run())
+    assert [(endpoint, chat_id) for endpoint, chat_id, _, _ in sent] == [
+        ("sendDocument", 444), ("sendMessage", 444), ("sendMessage", 111),
+    ]
+    assert "сборка.apk (0 МБ) не помещается в Telegram. Ссылка действует 24 часа:" in sent[1][2]["text"]
+    assert sent[2][2]["text"].startswith("APK\n\n📎 app.apk")
+    assert not list((tmp_path / "tmp").iterdir())
+
+
+def test_upload_larger_than_the_site_store_is_rejected(monkeypatch, tmp_path):
+    sent = []
+    monkeypatch.setenv("SITE_FILES_MAX_BYTES", "16")
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent, tmp_path) as http:
+            response = await http.post(
+                "/guest/444/file?name=a.bin", headers={"X-Webhook-Secret": "secret-444"}, content=b"x" * 17,
+            )
+            assert response.status_code == 413
+
+    asyncio.run(run())
+    assert sent == [] and not [path for path in tmp_path.rglob("*") if path.is_file()]
+
+
+def test_guest_file_opens_only_with_that_guests_secret(monkeypatch, tmp_path):
+    async def run():
+        async with make_guest_site(monkeypatch, [], tmp_path) as http:
+            url = webhooks.SiteFiles.from_env().save_private(444, b"photo")
+            key = url.rsplit("/", 1)[-1]
+            assert url == f"http://test/guest/444/files/{key}"
+            opened = await http.get(url, headers={"X-Webhook-Secret": "secret-444"})
+            assert (opened.status_code, opened.content) == (200, b"photo")
+            for path, secret, status in [
+                (f"/guest/444/files/{key}", "secret-555", 403),    # чужой гость
+                (f"/guest/444/files/{key}", "secret-owner", 403),
+                (f"/guest/444/files/{key}", "test-devin", 403),
+                (f"/guest/444/files/{key}", None, 403),
+                (f"/guest/555/files/{key}", "secret-555", 404),    # свой секрет не открывает чужую папку
+                (f"/guest/111/files/{key}", "secret-444", 403),    # файлов владельца на сайте нет вовсе
+                (f"/owner/111/files/{key}", "secret-owner", 404),
+                (f"/files/{key}/photo.jpg", None, 404),            # и без секрета по публичной ссылке
+            ]:
+                headers = {"X-Webhook-Secret": secret} if secret else {}
+                assert (await http.get(path, headers=headers)).status_code == status, path
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("taken", ["secret-444", "test-bridge", "test-devin"])
+def test_owner_file_secret_must_be_unique(monkeypatch, tmp_path, taken):
+    make_guest_site(monkeypatch, [], tmp_path)
+    monkeypatch.setenv("OWNER_FILE_SECRET", taken)
+    with pytest.raises(ValueError, match="OWNER_FILE_SECRET"):
+        webhooks.create_application()

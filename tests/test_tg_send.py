@@ -45,3 +45,26 @@ def test_send_apk_as_document(monkeypatch, tmp_path):
 
     monkeypatch.setattr(tg_send.requests, "post", post)
     assert tg_send.main() == 0
+
+
+def test_file_over_telegram_limit_goes_to_the_bridge_site(monkeypatch, tmp_path, capsys):
+    apk = tmp_path / "app.apk"
+    apk.write_bytes(b"apk!")
+    monkeypatch.setattr(tg_send, "MAX_FILE_SIZE", 3)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "fake")
+    monkeypatch.delenv("BRIDGE_SITE_URL", raising=False)
+    monkeypatch.setattr(sys, "argv", ["tg_send.py", "--chat", "222", "--file", str(apk), "--caption", "Готово"])
+    monkeypatch.setattr(tg_send, "load_dotenv", lambda: None)
+    post = Mock(side_effect=lambda url, **kwargs: Mock(status_code=200, body=kwargs["data"].read()))
+    monkeypatch.setattr(tg_send.requests, "post", post)
+
+    assert tg_send.main() == 1
+    assert "BRIDGE_SITE_URL" in capsys.readouterr().err and not post.called
+
+    monkeypatch.setenv("BRIDGE_SITE_URL", "https://site.example/")
+    monkeypatch.setenv("OWNER_FILE_SECRET", "owner-secret")
+    assert tg_send.main() == 0
+    call, = post.call_args_list
+    assert call.args == ("https://site.example/owner/222/file",)
+    assert call.kwargs["params"] == {"name": "app.apk", "caption": "Готово"}
+    assert call.kwargs["headers"] == {"X-Webhook-Secret": "owner-secret"}
