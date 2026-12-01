@@ -278,6 +278,9 @@ class Bridge:
         except TelegramError:
             await query.answer()
             return
+        # Нажатие подтверждается сразу: пока вебхук отвечает, Telegram может счесть
+        # его устаревшим, поэтому итог приходит сообщением в чат.
+        await query.answer()
         payload = {
             "source": "telegram",
             "kind": "merge",
@@ -293,9 +296,8 @@ class Bridge:
         except httpx.HTTPError as exc:
             LOG.warning("Не удалось передать мерж: %s", type(exc).__name__)
             await query.edit_message_reply_markup(reply_markup=merge_keyboard(url))
-            await query.answer(MERGE_FAILED, show_alert=True)
+            await message.reply_text(MERGE_FAILED, do_quote=True)
             return
-        await query.answer()
         await message.reply_text(MERGE_SENT.format(url=url), do_quote=True, disable_web_page_preview=True)
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):

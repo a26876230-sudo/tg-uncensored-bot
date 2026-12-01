@@ -542,11 +542,14 @@ def test_merge_button_hands_owner_confirmation_to_software_factory(monkeypatch, 
 def test_failed_merge_hand_off_brings_the_button_back(monkeypatch, tmp_path):
     received, calls = press_merge(monkeypatch, tmp_path, webhook_status=500)
     assert len(received) == 1
-    assert [endpoint for endpoint, _ in calls] == ["editMessageReplyMarkup", "editMessageReplyMarkup", "answerCallbackQuery"]
-    assert calls[1][1]["reply_markup"] == {"inline_keyboard": [[
+    assert [endpoint for endpoint, _ in calls] == [
+        "editMessageReplyMarkup", "answerCallbackQuery", "editMessageReplyMarkup", "sendMessage",
+    ]
+    assert calls[2][1]["reply_markup"] == {"inline_keyboard": [[
         {"text": "✅ Смержить", "callback_data": merge_callback(PR_URL)},
     ]]}
-    assert calls[2][1]["text"] == MERGE_FAILED and calls[2][1]["show_alert"] is True
+    assert calls[3][1]["text"] == MERGE_FAILED
+    assert calls[3][1]["reply_parameters"]["message_id"] == 77
 
 
 def test_second_press_after_the_button_is_gone_merges_nothing(monkeypatch, tmp_path):
