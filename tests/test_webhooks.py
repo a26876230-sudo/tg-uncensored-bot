@@ -107,3 +107,92 @@ def test_webhook_requires_valid_distinct_secrets(monkeypatch, secret):
     monkeypatch.setenv("BRIDGE_TELEGRAM_WEBHOOK_SECRET", secret)
     with pytest.raises(ValueError, match="BRIDGE_TELEGRAM_WEBHOOK_SECRET|distinct"):
         webhooks.create_application()
+
+
+def make_guest_site(monkeypatch, sent):
+    async def fake_telegram(self, url, method, request_data=None, **kwargs):
+        endpoint = url.rsplit("/", 1)[-1]
+        assert endpoint in ("sendMessage", "sendDocument")
+        params = dict(request_data.parameters)
+        files = request_data.multipart_data or {}
+        sent.append((endpoint, params.pop("chat_id"), params, {key: value[:2] for key, value in files.items()}))
+        result = {"message_id": 1, "date": 1, "chat": {"id": 1, "type": "private"}}
+        return 200, json.dumps({"ok": True, "result": result}).encode()
+
+    for key, value in {
+        "TELEGRAM_GUEST_IDS": "444,555,666",
+        "DEVIN_GUEST_WEBHOOK_URL_444": "https://guest-444.invalid",
+        "DEVIN_GUEST_WEBHOOK_SECRET_444": "secret-444",
+        "DEVIN_GUEST_WEBHOOK_URL_555": "https://guest-555.invalid",
+        "DEVIN_GUEST_WEBHOOK_SECRET_555": "secret-555",
+    }.items():
+        monkeypatch.setenv(key, value)
+    app, _ = make_applications(monkeypatch, [])
+    monkeypatch.setattr(HTTPXRequest, "do_request", fake_telegram)
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+
+
+def test_guest_reply_reaches_only_that_guests_chat(monkeypatch):
+    sent = []
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent) as http:
+            headers = {"X-Webhook-Secret": "secret-444"}
+            # Чат из тела запроса игнорируется: адресат задаётся только путём и секретом.
+            reply = {"text": "Готово", "chat_id": 111}
+            assert (await http.post("/guest/444/reply", headers=headers, json=reply)).status_code == 200
+            response = await http.post(
+                "/guest/444/file", headers=headers, content=b"%PDF",
+                params={"name": "../report.pdf", "caption": "Отчёт"},
+            )
+            assert response.status_code == 200
+
+    asyncio.run(run())
+    assert sent == [
+        ("sendMessage", 444, {"text": "Готово"}, {}),
+        ("sendDocument", 444, {"caption": "Отчёт"}, {"document": ("report.pdf", b"%PDF")}),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("chat_id", "secret"),
+    [
+        (111, "secret-444"),      # чат владельца с секретом гостя
+        (111, "test-devin"),      # чат владельца с секретом вебхука владельца
+        (555, "secret-444"),      # чужой гость
+        (666, "secret-444"),      # гость без настроенного вебхука
+        (999, "secret-444"),      # посторонний чат
+        (444, "wrong"),
+        (444, None),
+    ],
+)
+@pytest.mark.parametrize("kind", ["reply", "file?name=a.txt"])
+def test_guest_secret_cannot_send_to_any_other_chat(monkeypatch, chat_id, secret, kind):
+    sent = []
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent) as http:
+            headers = {"X-Webhook-Secret": secret} if secret else {}
+            response = await http.post(f"/guest/{chat_id}/{kind}", headers=headers, json={"text": "Привет"})
+            assert response.status_code == 403
+
+    asyncio.run(run())
+    assert sent == []
+
+
+def test_guest_reply_rejects_bad_requests_without_sending(monkeypatch):
+    sent = []
+    monkeypatch.setattr(webhooks, "MAX_FILE_BYTES", 8)
+
+    async def run():
+        async with make_guest_site(monkeypatch, sent) as http:
+            headers = {"X-Webhook-Secret": "secret-444"}
+            assert (await http.get("/guest/444/reply", headers=headers)).status_code == 405
+            assert (await http.post("/guest/444/reply", headers=headers, json={"text": " "})).status_code == 400
+            assert (await http.post("/guest/444/reply", headers=headers, content=b"{")).status_code == 400
+            assert (await http.post("/guest/444/file", headers=headers, content=b"data")).status_code == 400
+            too_large = await http.post("/guest/444/file?name=a.bin", headers=headers, content=b"x" * 9)
+            assert too_large.status_code == 413
+
+    asyncio.run(run())
+    assert sent == []

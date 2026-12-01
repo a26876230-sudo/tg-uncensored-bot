@@ -1,6 +1,6 @@
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import httpx
 from dotenv import load_dotenv
@@ -13,6 +13,39 @@ from telegram_common import parse_owner_ids, split_text
 
 
 LOG = logging.getLogger(__name__)
+GUEST_PENDING = "⏳ Доступ ещё настраивается. Попробуйте позже."
+
+
+@dataclass(frozen=True)
+class Webhook:
+    url: str
+    secret: str
+
+
+def parse_guests(owner_ids: tuple[int, ...], owner: Webhook) -> dict[int, Webhook | None]:
+    raw = os.environ.get("TELEGRAM_GUEST_IDS", "").strip()
+    if not raw:
+        return {}
+    try:
+        ids = tuple(int(item.strip()) for item in raw.split(","))
+    except ValueError:
+        ids = ()
+    if not ids or any(user_id <= 0 for user_id in ids):
+        raise ValueError("TELEGRAM_GUEST_IDS должен содержать числовые ID через запятую.")
+    guests = {}
+    for user_id in ids:
+        if user_id in owner_ids:
+            raise ValueError(f"ID {user_id} указан и в TELEGRAM_OWNER_ID, и в TELEGRAM_GUEST_IDS.")
+        url = os.environ.get(f"DEVIN_GUEST_WEBHOOK_URL_{user_id}", "").strip()
+        secret = os.environ.get(f"DEVIN_GUEST_WEBHOOK_SECRET_{user_id}", "").strip()
+        if url == owner.url:
+            raise ValueError(f"DEVIN_GUEST_WEBHOOK_URL_{user_id} не должен совпадать с DEVIN_WEBHOOK_URL.")
+        # Секрет гостя подтверждает и его ответы, поэтому он не может быть общим.
+        taken = [owner.secret, *(guest.secret for guest in guests.values() if guest)]
+        if secret and secret in taken:
+            raise ValueError(f"DEVIN_GUEST_WEBHOOK_SECRET_{user_id} должен быть уникальным.")
+        guests[user_id] = Webhook(url, secret) if url and secret else None
+    return guests
 
 
 @dataclass(frozen=True)
@@ -22,6 +55,8 @@ class Config:
     owner_ids: tuple[int, ...]
     webhook_url: str
     webhook_secret: str
+    # Гость без настроенного вебхука хранится как None и никуда не пересылается.
+    guests: dict[int, Webhook | None] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls):
@@ -34,7 +69,9 @@ class Config:
         if missing:
             raise ValueError(f"Укажите переменные: {', '.join(missing)}")
         token, groq_key, owner_ids, webhook_url, webhook_secret = values
-        return cls(token, groq_key, parse_owner_ids(owner_ids), webhook_url, webhook_secret)
+        owner_ids = parse_owner_ids(owner_ids)
+        guests = parse_guests(owner_ids, Webhook(webhook_url, webhook_secret))
+        return cls(token, groq_key, owner_ids, webhook_url, webhook_secret, guests)
 
 
 class Bridge:
@@ -47,15 +84,29 @@ class Bridge:
         user = message.from_user
         if message.chat.type != ChatType.PRIVATE or user is None or user.is_bot:
             return False
-        if user.id not in self.config.owner_ids:
+        if user.id in self.config.owner_ids:
+            return True
+        if user.id not in self.config.guests:
             await message.reply_text(f"Нет доступа. Ваш Telegram ID: {user.id}")
+            return False
+        if self.config.guests[user.id] is None:
+            await message.reply_text(GUEST_PENDING)
             return False
         return True
 
+    def webhook_for(self, user_id: int) -> Webhook:
+        if user_id in self.config.owner_ids:
+            return Webhook(self.config.webhook_url, self.config.webhook_secret)
+        return self.config.guests[user_id]
+
+    def destination(self, user_id: int) -> str:
+        return " в Software Factory" if user_id in self.config.owner_ids else ""
+
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message and await self.authorized(update.message):
+            destination = self.destination(update.message.from_user.id)
             await update.message.reply_text(
-                "Отправьте текст или голосовое сообщение — передам задачу в Software Factory."
+                f"Отправьте текст или голосовое сообщение — передам задачу{destination}."
             )
 
     async def show_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -76,10 +127,10 @@ class Bridge:
         )
         return result.text.strip()
 
-    async def forward(self, payload: dict):
+    async def forward(self, webhook: Webhook, payload: dict):
         response = await self.http.post(
-            self.config.webhook_url,
-            headers={"X-Webhook-Secret": self.config.webhook_secret},
+            webhook.url,
+            headers={"X-Webhook-Secret": webhook.secret},
             json=payload,
         )
         response.raise_for_status()
@@ -124,10 +175,10 @@ class Bridge:
             return
 
         try:
-            await self.forward(payload)
+            await self.forward(self.webhook_for(sender.id), payload)
         except httpx.HTTPError as exc:
             LOG.warning("Не удалось передать задачу: %s", type(exc).__name__)
-            await message.reply_text("❌ Не удалось передать задачу в Software Factory.")
+            await message.reply_text(f"❌ Не удалось передать задачу{self.destination(sender.id)}.")
         else:
             await message.reply_text("✅ Передал задачу")
 
