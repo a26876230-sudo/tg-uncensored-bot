@@ -90,6 +90,7 @@ def test_merge_button_rides_on_the_last_chunk(monkeypatch):
 
 
 @pytest.mark.parametrize("url", [
+    "",
     "https://github.com/owner/repo/issues/1",
     "https://example.com/owner/repo/pull/1",
     f"https://github.com/owner/{'r' * 60}/pull/1",

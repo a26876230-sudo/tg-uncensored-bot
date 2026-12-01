@@ -95,7 +95,7 @@ def main():
                     send(token, "sendDocument", data, files={"document": (args.file.name, file)})
         else:
             # Неверная ссылка на PR не должна оставить в чате текст без кнопки.
-            button = {"text": MERGE_BUTTON, "callback_data": merge_callback(args.merge)} if args.merge else None
+            button = {"text": MERGE_BUTTON, "callback_data": merge_callback(args.merge)} if args.merge is not None else None
             chunks = list(split_text(args.text))
             for index, chunk in enumerate(chunks, 1):
                 data = {"chat_id": chat_id, "text": chunk}
