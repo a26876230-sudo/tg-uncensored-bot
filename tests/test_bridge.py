@@ -11,7 +11,8 @@ import pytest
 from telegram import Update
 from telegram.request import HTTPXRequest
 
-from bridge import GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Webhook, build_application
+from site_files import SiteFiles
+from bridge import GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, Bridge, Config, Webhook, build_application
 
 
 def make_message(user_id=111, **fields):
@@ -26,9 +27,9 @@ def make_message(user_id=111, **fields):
 GUESTS = {444: Webhook("https://guest.example/hook", "guest-secret"), 555: None}
 
 
-def make_bridge(transport, groq=None):
+def make_bridge(transport, groq=None, files=None):
     config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret", GUESTS)
-    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)))
+    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files)
 
 
 def route(bridge, message):
@@ -105,8 +106,23 @@ def test_guest_replies_do_not_name_the_owner_setup():
     ]
 
 
+def test_forward_status_and_unforwarded_start_are_logged_without_text_or_secret(caplog):
+    message = make_message(444, text="Собери APK")
+    bridge = make_bridge(lambda request: httpx.Response(403))
+
+    async def run():
+        async with bridge.http:
+            await bridge.start(SimpleNamespace(message=message), None)
+            await bridge.handle_message(SimpleNamespace(message=message), None)
+    with caplog.at_level("INFO", logger="bridge"):
+        asyncio.run(run())
+    assert "Команда /start от 444: в вебхук не пересылается" in caplog.messages
+    assert "Вебхук для чата 444 ответил HTTP 403" in caplog.messages
+    assert "Собери APK" not in caplog.text and "guest-secret" not in caplog.text
+
+
 @pytest.mark.parametrize("field", ["document", "photo"])
-def test_guest_attachments_are_refused_instead_of_forwarded(field):
+def test_guest_attachments_are_refused_without_a_site_to_serve_them(field):
     attachment = SimpleNamespace(file_id="file-id", file_name="task.txt")
     message = make_message(444, caption="Смотри файл", **{field: [attachment] if field == "photo" else attachment})
     route(make_bridge(lambda request: pytest.fail("unexpected webhook")), message)
@@ -117,6 +133,57 @@ OWNER_ENV = {
     "TELEGRAM_BOT_TOKEN": "123:fake", "GROQ_API_KEY": "fake", "TELEGRAM_OWNER_ID": "111",
     "DEVIN_WEBHOOK_URL": "https://devin.example/hook", "DEVIN_WEBHOOK_SECRET": "fake-secret",
 }
+
+
+def make_attachment(data, size):
+    file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(data)))
+    return SimpleNamespace(
+        file_id="file-id", file_name="task.txt", file_size=size, get_file=AsyncMock(return_value=file),
+    )
+
+
+@pytest.mark.parametrize(("field", "name"), [("document", "task.txt"), ("photo", "photo.jpg")])
+def test_guest_attachment_is_handed_over_as_a_site_link_not_a_file_id(tmp_path, field, name):
+    attachment = make_attachment(b"content", 7)
+    message = make_message(444, caption="Смотри", **{field: [attachment] if field == "photo" else attachment})
+    requests = []
+
+    def post(request):
+        requests.append((str(request.url), json.loads(request.content)))
+        return httpx.Response(204)
+
+    route(make_bridge(post, files=SiteFiles(str(tmp_path), "https://site.example")), message)
+    (url, payload), = requests
+    link = payload["attachments"][0]["url"]
+    assert url == "https://guest.example/hook"
+    assert payload["attachments"] == [{"url": link, "file_name": name}] and "file-id" not in json.dumps(payload)
+    assert link.startswith("https://site.example/guest/444/files/")
+    assert (tmp_path / "private" / "444" / link.rsplit("/", 1)[-1]).read_bytes() == b"content"
+    assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+
+
+def test_guest_attachment_over_telegram_limit_is_refused_in_russian(tmp_path):
+    attachment = make_attachment(b"", 20 * 1024 * 1024 + 1)
+    message = make_message(444, document=attachment)
+    files = SiteFiles(str(tmp_path), "https://site.example")
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook"), files=files), message)
+    attachment.get_file.assert_not_awaited()
+    message.reply_text.assert_awaited_once_with(GUEST_FILE_TOO_BIG)
+    assert GUEST_FILE_TOO_BIG == "📎 Файл слишком большой: принимаются файлы до 20 МБ."
+
+
+def test_site_files_expire_and_oldest_are_evicted_to_fit(tmp_path):
+    files = SiteFiles(str(tmp_path), "https://site.example", max_bytes=10)
+    old, kept = (files.save_private(444, b"12345").rsplit("/", 1)[-1] for _ in range(2))
+    os.utime(files.private_path(444, old), (1, 1))
+    assert files.private_path(444, old) is None                     # старше суток не отдаётся
+    newest = files.save_private(555, b"123456").rsplit("/", 1)[-1]  # и удаляется, а затем вытесняется самый старый
+    assert [path.name for path in files.stored()] == [newest]
+    assert files.private_path(444, kept) is None and files.save_private(444, b"x" * 11) is None
+    upload = files.temporary()
+    upload.write_bytes(b"12345")                                    # загрузка в процессе не вытесняется
+    assert files.save_private(444, b"123456") is None and upload.exists()
+    assert files.save_private(444, b"12345") and [path.parent.name for path in files.stored()] == ["tmp", "444"]
 
 
 def load_config(monkeypatch, **env):

@@ -7,14 +7,20 @@ from dotenv import load_dotenv
 from groq import AsyncGroq
 from telegram import Message, Update
 from telegram.constants import ChatType
+from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
+from site_files import SiteFiles
 from telegram_common import parse_owner_ids, split_text
 
 
 LOG = logging.getLogger(__name__)
 GUEST_PENDING = "⏳ Доступ ещё настраивается. Попробуйте позже."
 GUEST_NO_FILES = "📎 Файлы и фото пока не принимаются. Отправьте текст или голосовое сообщение."
+GUEST_FILE_TOO_BIG = "📎 Файл слишком большой: принимаются файлы до 20 МБ."
+GUEST_FILE_FAILED = "❌ Не удалось получить файл. Попробуйте отправить его ещё раз."
+# Больше Telegram не отдаёт боту через getFile.
+MAX_GUEST_FILE_BYTES = 20 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -76,10 +82,12 @@ class Config:
 
 
 class Bridge:
-    def __init__(self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient):
+    def __init__(self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient, files: SiteFiles | None = None):
         self.config = config
         self.groq = groq
         self.http = http
+        # Без сайта с вебхуками гостю неоткуда скачать файл, и вложения не принимаются.
+        self.files = files
 
     async def authorized(self, message: Message) -> bool:
         user = message.from_user
@@ -105,6 +113,7 @@ class Bridge:
 
     async def start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.message and await self.authorized(update.message):
+            LOG.info("Команда /start от %s: в вебхук не пересылается", update.message.from_user.id)
             destination = self.destination(update.message.from_user.id)
             await update.message.reply_text(
                 f"Отправьте текст или голосовое сообщение — передам задачу{destination}."
@@ -134,17 +143,37 @@ class Bridge:
             headers={"X-Webhook-Secret": webhook.secret},
             json=payload,
         )
+        LOG.info("Вебхук для чата %s ответил HTTP %s", payload["chat_id"], response.status_code)
         response.raise_for_status()
+
+    async def guest_attachment(self, message: Message, name: str) -> dict | None:
+        """Гостю нельзя отдавать file_id: без токена бота он бесполезен. Мост
+        скачивает файл сам и передаёт ссылку на свой сайт."""
+        if self.files is None:
+            await message.reply_text(GUEST_NO_FILES)
+            return None
+        media = message.document or message.photo[-1]
+        if (media.file_size or 0) > MAX_GUEST_FILE_BYTES:
+            await message.reply_text(GUEST_FILE_TOO_BIG)
+            return None
+        try:
+            file = await media.get_file()
+            data = await file.download_as_bytearray()
+        except TelegramError as exc:
+            LOG.warning("Не удалось скачать файл гостя: %s", type(exc).__name__)
+            await message.reply_text(GUEST_FILE_FAILED)
+            return None
+        url = self.files.save_private(message.chat.id, bytes(data))
+        if url is None:
+            await message.reply_text(GUEST_FILE_FAILED)
+            return None
+        return {"url": url, "file_name": name}
 
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message or not await self.authorized(message):
             return
         sender = message.from_user
-        # Вложение пересылается как file_id, а скачать его можно только с токеном бота, которого у гостя нет.
-        if sender.id in self.config.guests and (message.document or message.photo):
-            await message.reply_text(GUEST_NO_FILES)
-            return
         payload = {
             "source": "telegram",
             "kind": "text",
@@ -153,13 +182,16 @@ class Bridge:
             "from": sender.username or sender.full_name,
             "text": message.text or message.caption or "",
         }
-        if message.document:
-            payload["attachments"] = [{
-                "file_id": message.document.file_id,
-                "file_name": message.document.file_name or "document",
-            }]
-        elif message.photo:
-            payload["attachments"] = [{"file_id": message.photo[-1].file_id, "file_name": "photo.jpg"}]
+        if message.document or message.photo:
+            media = message.document or message.photo[-1]
+            name = (message.document.file_name or "document") if message.document else "photo.jpg"
+            if sender.id in self.config.guests:
+                attachment = await self.guest_attachment(message, name)
+                if attachment is None:
+                    return
+            else:
+                attachment = {"file_id": media.file_id, "file_name": name}
+            payload["attachments"] = [attachment]
 
         if message.voice or message.audio or message.video_note:
             try:
@@ -191,7 +223,7 @@ class Bridge:
 def build_application(config: Config) -> Application:
     groq = AsyncGroq(api_key=config.groq_key, timeout=60)
     http = httpx.AsyncClient(timeout=15)
-    bridge = Bridge(config, groq, http)
+    bridge = Bridge(config, groq, http, SiteFiles.from_env())
 
     async def shutdown(application: Application):
         await groq.close()
