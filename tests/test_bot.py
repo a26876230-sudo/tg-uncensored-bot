@@ -166,6 +166,12 @@ def dispatch(monkeypatch, tmp_path):
     return run
 
 
+@pytest.fixture(autouse=True)
+def legacy_history_window(monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 100)
+    monkeypatch.setattr("bot.SUMMARY_BATCH", 1)
+
+
 def completion(content):
     return httpx.Response(200, json={"choices": [{"message": {"content": content}}]})
 
@@ -2802,7 +2808,7 @@ def test_chime_in_requires_topic_roll_message_count_and_cooldowns(dispatch, monk
     assert dispatch(reply, messages(), search_enabled=True, boundary_api=check) == [
         (-1, "Хорошее кино!"), (-2, "Хорошее кино!"), (-1, "Хорошее кино!"),
     ]
-    assert checked == [f"Owner: {CHIME_TEXT}"] * 3
+    assert checked == [f"Owner: {CHIME_TEXT}"]
 
 
 def test_chime_in_uses_same_bubbles_without_replying_to_other_messages(dispatch, monkeypatch):
