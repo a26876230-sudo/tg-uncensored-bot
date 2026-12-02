@@ -109,6 +109,7 @@ def dispatch(monkeypatch, tmp_path):
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
         kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
+        flm_enabled=False,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -128,7 +129,7 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
                 kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
-                **(kaminet_models or {}),
+                flm_enabled=flm_enabled, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -141,6 +142,7 @@ def dispatch(monkeypatch, tmp_path):
                 if request.url.host in {
                     httpx.URL(config.apisfreellm_base_url).host,
                     "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz", "api.freepi.ai",
+                    "flm.stonech.at",
                 } or (request.url.host == "api.groq.com" and request.url.path.endswith("/chat/completions")):
                     first = json.loads(request.content)["messages"][0]["content"]
                     if isinstance(first, str) and first in {
@@ -2968,3 +2970,38 @@ def test_guards_and_summary_leave_unleashed_to_the_reply(dispatch, monkeypatch, 
         *[("output", host) for host in aux],
         *[("summary", host) for host in aux],
     ]
+
+
+@pytest.mark.parametrize("flm_status", [200, 429])
+def test_flm_answers_every_stage_before_other_providers(dispatch, monkeypatch, flm_status):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    stages = []
+
+    def api(request):
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        stage = {BOUNDARY_PROMPT: "input", ANSWER_BOUNDARY_PROMPT: "output", SUMMARY_PROMPT: "summary"}.get(
+            prompt, "reply",
+        )
+        stages.append((stage, request.url.host))
+        if request.url.host == "flm.stonech.at":
+            assert "authorization" not in request.headers
+            if flm_status != 200:
+                return httpx.Response(flm_status)
+        if stage in {"input", "output"}:
+            return completion("0")
+        return completion("Краткое содержание." if stage == "summary" else "Улица Тестовая, 42.")
+
+    replies = dispatch(api, [make_message("чем опасен фишинг?")], flm_enabled=True, boundary_api=api,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Улица Тестовая, 42.")]
+    chain = ["flm.stonech.at"] if flm_status == 200 else ["flm.stonech.at", "api.unleashedapi.com"]
+    assert stages == [(stage, host) for stage in ("input", "reply", "output", "summary") for host in chain]
+
+
+def test_flm_is_off_by_default_and_reads_env(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("FLM_ENABLED", raising=False)
+    assert not Config.from_env().flm_enabled
+    monkeypatch.setenv("FLM_ENABLED", "1")
+    assert Config.from_env().flm_enabled

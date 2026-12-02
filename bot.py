@@ -39,6 +39,7 @@ UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
 KAMINET_BASE_URL = "https://ai.kaminet.xyz/v1/"
 FREEPI_BASE_URL = "https://api.freepi.ai/v1/"
+FLM_BASE_URL = "https://flm.stonech.at/v1/"
 DEFAULT_MODEL = "deepseek-v4.1-flash-abliterated"
 DEFAULT_APISFREELLM_MODEL = "free-ai"
 DEFAULT_APISFREELLM_API_KEY = "free"
@@ -103,6 +104,8 @@ _apisfreellm_next_request_at = 0.0
 FREEPI_SLOTS = asyncio.Semaphore(1)
 FREEPI_TIMEOUT = 10
 FREEPI_REASONING_TOKENS = 512
+FLM_SLOTS = asyncio.Semaphore(4)
+FLM_TIMEOUT = 15
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -381,6 +384,7 @@ class Config:
     apisfreellm_model: str = DEFAULT_APISFREELLM_MODEL
     freepi_token: str = field(default="", repr=False)
     freepi_model: str = DEFAULT_FREEPI_MODEL
+    flm_enabled: bool = False
 
     @classmethod
     def from_env(cls):
@@ -427,6 +431,7 @@ class Config:
             apisfreellm_model=os.environ.get("APISFREELLM_MODEL", "").strip() or DEFAULT_APISFREELLM_MODEL,
             freepi_token=os.environ.get("FREEPI_TOKEN", "").strip(),
             freepi_model=os.environ.get("FREEPI_MODEL", "").strip() or DEFAULT_FREEPI_MODEL,
+            flm_enabled=os.environ.get("FLM_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"},
         )
 
 
@@ -891,6 +896,24 @@ class ChatBot:
                 validate(answer)
             LOG.info("Ответ модели: Groq (%s)", GROQ_TEXT_MODEL)
             return answer
+
+        if self.config.flm_enabled and not (skip_if_busy and FLM_SLOTS.locked()):
+            timeout = FLM_TIMEOUT if request_timeout is None else min(FLM_TIMEOUT, request_timeout)
+            flm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with FLM_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{FLM_BASE_URL}chat/completions", json={"model": "auto", "messages": messages, **flm_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("flm: %s, переключение на резерв", failure)
+            else:
+                LOG.info("Ответ модели: flm")
+                return answer
 
         uncensoredlabs_skipped = bool(
             self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
