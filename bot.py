@@ -1296,7 +1296,7 @@ class ChatBot:
         expires = max(0, len(recent) - 2 * HISTORY_MESSAGES)
         can_summarize = (
             overflow > 0 and (not safe_mode or bool(self.config.groq_key))
-            and time.monotonic() >= memory.next_summary_at
+            and (expires > 0 or time.monotonic() >= memory.next_summary_at)
         )
         if not expires or can_summarize:
             self.store.save(chat_id, updated)

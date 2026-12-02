@@ -3022,7 +3022,7 @@ def test_rate_limit_notice_is_posted_once_per_chat_while_limited(dispatch, monke
 
 
 def test_failed_summary_backs_off_instead_of_retrying_every_message(tmp_path, monkeypatch):
-    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 3)
     clock = 1000.0
     monkeypatch.setattr("bot.time.monotonic", lambda: clock)
     summaries = []
@@ -3042,10 +3042,13 @@ def test_failed_summary_backs_off_instead_of_retrying_every_message(tmp_path, mo
                 for i in range(6):
                     await bot.remember(-1, memory, {"role": "user", "content": f"запись {i}"}, safe_mode=True)
                 assert summaries == [1000.0]
-                assert len(memory.recent) == 4
+                assert len(memory.recent) == 6
                 clock += SUMMARY_RETRY_DELAY
+                await bot.remember(-1, memory, safe_mode=True)
+                assert summaries == [1000.0, clock]
                 await bot.remember(-1, memory, {"role": "user", "content": "запись 6"}, safe_mode=True)
-                assert summaries == [1000.0, 1000.0 + SUMMARY_RETRY_DELAY]
+                assert summaries == [1000.0, clock, clock]
+                assert len(memory.recent) == 6
             finally:
                 bot.store.close()
 
