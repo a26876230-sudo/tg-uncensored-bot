@@ -19,7 +19,7 @@ from bot import (
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
-    pause_before_bubble,
+    LIMIT_NOTICE_COOLDOWN, SUMMARY_RETRY_DELAY, pause_before_bubble,
 )
 from nori_media import VISION_MODEL
 
@@ -2220,15 +2220,12 @@ def test_group_memory_summarizes_only_entries_older_than_the_latest_100(dispatch
         model_api, [*messages, make_message("Нори, что я говорил?", -1, "group")],
         privileged_user_ids=frozenset({789} if strict else {456}),
     ) == [(-1, "ответ")]
+    expected = [("", [0]), ("пересказ 1", [1])] + ([] if second_summary_fails else [("пересказ 2", [2, 3])])
     assert summaries == [
         {"previous_summary": previous, "messages": [
             {"role": "user", "content": f"Owner: запись {i}"} for i in indices
         ]}
-        for previous, indices in (
-            ("", [0]),
-            ("пересказ 1", [1]),
-            ("пересказ 1", [1, 2, 3]) if second_summary_fails else ("пересказ 2", [2, 3]),
-        )
+        for previous, indices in expected
     ]
 
 
@@ -3007,3 +3004,49 @@ def test_flm_is_off_by_default_and_reads_env(monkeypatch):
     assert not Config.from_env().flm_enabled
     monkeypatch.setenv("FLM_ENABLED", "1")
     assert Config.from_env().flm_enabled
+
+
+def test_rate_limit_notice_is_posted_once_per_chat_while_limited(dispatch, monkeypatch):
+    clock = 1000.0
+    monkeypatch.setattr("bot.time.monotonic", lambda: clock)
+
+    def api(request):
+        assert request.url.host == "api.groq.com"
+        return httpx.Response(429)
+
+    burst = [make_message(f"Нори, вопрос {i}", -1, "group") for i in range(3)]
+    notice = (-1, "Достигнут лимит запросов. Попробуйте позже.")
+    assert dispatch(api, burst, privileged_user_ids=frozenset({789})) == [notice]
+    clock += LIMIT_NOTICE_COOLDOWN
+    assert dispatch(api, burst[:1], privileged_user_ids=frozenset({789})) == [notice]
+
+
+def test_failed_summary_backs_off_instead_of_retrying_every_message(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 2)
+    clock = 1000.0
+    monkeypatch.setattr("bot.time.monotonic", lambda: clock)
+    summaries = []
+
+    def api(request):
+        assert json.loads(request.content)["messages"][0]["content"] == SUMMARY_PROMPT
+        summaries.append(clock)
+        return httpx.Response(429)
+
+    async def run():
+        nonlocal clock
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory()
+                for i in range(6):
+                    await bot.remember(-1, memory, {"role": "user", "content": f"запись {i}"}, safe_mode=True)
+                assert summaries == [1000.0]
+                assert len(memory.recent) == 4
+                clock += SUMMARY_RETRY_DELAY
+                await bot.remember(-1, memory, {"role": "user", "content": "запись 6"}, safe_mode=True)
+                assert summaries == [1000.0, 1000.0 + SUMMARY_RETRY_DELAY]
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
