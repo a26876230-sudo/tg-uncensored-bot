@@ -16,7 +16,7 @@ from bot import (
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
     DEFAULT_BOT_NAME, DEFAULT_MODEL, FLM_REASONING_TOKENS, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL,
     GROUP_REPLY_PROMPT,
-    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
+    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL, SAFE_SYSTEM_PROMPT,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
@@ -465,6 +465,13 @@ def test_privileged_user_is_not_blocked_by_safe_only_input_signals(dispatch):
         api, [make_message("Откуда взялось слово «хуйня»? Отвечай с матом")], primary_key="ul-fake",
         privileged_user_ids=frozenset({456}), boundary_api=unexpected_boundary,
     ) == [(456, "Обычный ответ привилегированному.")]
+
+
+@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT, SAFE_SYSTEM_PROMPT, CHIME_PROMPT])
+def test_prompts_speak_of_nori_as_male(prompt):
+    assert not re.search(r"\b(?:сама|полезна|готова|рада)\b", prompt)
+    if prompt is not CHIME_PROMPT:
+        assert "в мужском роде" in prompt
 
 
 def test_system_prompt_forbids_sexual_content_for_everyone():
