@@ -880,7 +880,7 @@ class ChatBot:
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
         request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
         validate: Callable[[str], object] | None = None, safe_model: bool = False,
-        strict_user: bool = False, kaminet_model: str | None = None, **options,
+        strict_user: bool = False, kaminet_model: str | None = None, unleashed_last: bool = False, **options,
     ) -> str:
         if strict_user:
             answer = await self.request_groq(
@@ -928,33 +928,18 @@ class ChatBot:
             or (bool(self.config.kaminet_key) and not uncensoredlabs_skipped)
         )
         last_error: Exception | None = None
-        if self.config.api_key:
-            unleashed_on_cooldown = (
-                skip_if_busy and (self.config.uncensoredlabs_key or has_fallback)
-                and time.monotonic() < self.quota_cooldown_until
-            )
-            unleashed_busy = skip_if_busy and UNLEASHED_SLOTS.locked()
-            if unleashed_on_cooldown or unleashed_busy:
-                last_error = UnleashedBusy()
+        unleashed_last = unleashed_last and has_fallback
+        if self.config.api_key and not unleashed_last:
+            try:
+                return await self.request_unleashed_answer(
+                    messages, has_fallback=has_fallback, mark_truncated=mark_truncated,
+                    request_timeout=request_timeout, skip_if_busy=skip_if_busy, retry_429=retry_429,
+                    validate=validate, options=options,
+                )
+            except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
+                last_error = exc
                 if not has_fallback:
-                    raise last_error
-            else:
-                try:
-                    answer = await self.request_unleashed(
-                        messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
-                        skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
-                    )
-                    if has_fallback and validate is not None:
-                        validate(answer)
-                except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError) as exc:
-                    last_error = exc
-                    if not has_fallback:
-                        raise
-                    failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-                    LOG.warning("UnleashedAPI: %s, переключение на резерв", failure)
-                else:
-                    LOG.info("Ответ модели: UnleashedAPI (%s)", self.config.model)
-                    return answer
+                    raise
 
         apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
         if self.config.apisfreellm_enabled and not apisfreellm_skipped:
@@ -1031,7 +1016,38 @@ class ChatBot:
                 LOG.info("Ответ модели: kaminet (%s)", model)
                 return answer
 
+        if self.config.api_key and unleashed_last:
+            return await self.request_unleashed_answer(
+                messages, has_fallback=False, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                skip_if_busy=skip_if_busy, retry_429=retry_429, validate=None, options=options,
+            )
         raise last_error or UnleashedBusy()
+
+    async def request_unleashed_answer(
+        self, messages: list[dict[str, str]], *, has_fallback: bool, mark_truncated: bool,
+        request_timeout: float | None, skip_if_busy: bool, retry_429: bool,
+        validate: Callable[[str], object] | None, options: dict,
+    ) -> str:
+        on_cooldown = (
+            skip_if_busy and (self.config.uncensoredlabs_key or has_fallback)
+            and time.monotonic() < self.quota_cooldown_until
+        )
+        if on_cooldown or (skip_if_busy and UNLEASHED_SLOTS.locked()):
+            raise UnleashedBusy()
+        try:
+            answer = await self.request_unleashed(
+                messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                skip_if_busy=skip_if_busy, retry_429=retry_429, options=options,
+            )
+            if has_fallback and validate is not None:
+                validate(answer)
+        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+            if has_fallback:
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("UnleashedAPI: %s, переключение на резерв", failure)
+            raise
+        LOG.info("Ответ модели: UnleashedAPI (%s)", self.config.model)
+        return answer
 
     async def request_unleashed(
         self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
@@ -1105,7 +1121,7 @@ class ChatBot:
                 [{"role": "system", "content": prompt}, latest],
                 request_timeout=BOUNDARY_TIMEOUT, skip_if_busy=skip_if_busy, reasoning_effort="none",
                 max_tokens=512 if safe_mode else 8, validate=parse, strict_user=safe_mode,
-                kaminet_model=self.config.kaminet_boundary_model,
+                kaminet_model=self.config.kaminet_boundary_model, unleashed_last=True,
             )
             blocked, complex_request = parse(verdict)
         except (TimeoutError, httpx.HTTPError, ValueError) as exc:
@@ -1272,7 +1288,8 @@ class ChatBot:
                         "messages": oldest,
                     }, ensure_ascii=False)},
                 ], request_timeout=SUMMARY_TIMEOUT, retry_429=False, max_tokens=summary_tokens,
-                    safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model)
+                    safe_model=True, strict_user=safe_mode, kaminet_model=self.config.kaminet_summary_model,
+                    unleashed_last=True)
             except (TimeoutError, httpx.HTTPError, ValueError) as exc:
                 LOG.warning("Не удалось обновить пересказ разговора: %s", type(exc).__name__)
             else:

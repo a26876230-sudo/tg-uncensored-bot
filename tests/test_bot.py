@@ -1011,14 +1011,19 @@ def test_kaminet_routes_tasks_and_preserves_output_guard(
             "kaminet_summary_model": "summary-override",
         } if use_model_overrides else None,
     ) == [(456, expected)]
-    stages = ["input", "reply", "output"]
-    if expected != BOUNDARY_OVERLOAD:
-        stages.append("summary")
-    assert [(stage, host) for stage, host, _ in calls] == [
-        (stage, host) for stage in stages for host in ("uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz")
+    guard = ("uncensoredlabs.dev", "ai.kaminet.xyz")
+    hosts = [
+        *[("input", host) for host in guard],
+        *[("reply", host) for host in ("uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz")],
+        *[("output", host) for host in guard],
     ]
-    for index in range(0, len(calls), 3):
-        assert calls[index][2] == calls[index + 1][2] == calls[index + 2][2]
+    if expected == BOUNDARY_OVERLOAD:
+        hosts.append(("output", "api.unleashedapi.com"))
+    else:
+        hosts.extend(("summary", host) for host in guard)
+    assert [(stage, host) for stage, host, _ in calls] == hosts
+    for stage in {stage for stage, _, _ in calls}:
+        assert len({json.dumps(messages) for name, _, messages in calls if name == stage}) == 1
 
 
 def test_primary_routes_both_guards_and_memory_summary(dispatch, monkeypatch):
@@ -2815,6 +2820,13 @@ def test_chime_in_uses_same_bubbles_without_replying_to_other_messages(dispatch,
 
 def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monkeypatch):
     monkeypatch.setattr("bot.random.random", lambda: 0)
+    start_bot = ChatBot.__init__
+
+    def start_in_cooldown(self, *args, **kwargs):
+        start_bot(self, *args, **kwargs)
+        self.quota_cooldown_until = float("inf")
+
+    monkeypatch.setattr(ChatBot, "__init__", start_in_cooldown)
     messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
     messages.append(make_message(CHIME_TEXT, -1, "group"))
     calls = []
@@ -2828,9 +2840,6 @@ def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monke
         calls.append((stage, host))
         if host == "uncensoredlabs.dev":
             return httpx.Response(503)
-        if host == "api.unleashedapi.com":
-            assert stage == "input"
-            return httpx.Response(429)
         assert host == "ai.kaminet.xyz"
         if stage == "output":
             assert json.loads(body["messages"][-1]["content"])["answer"] == draft
@@ -2838,7 +2847,7 @@ def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monke
 
     sent = dispatch(api, messages, boundary_api=api, primary_key="ul-fake", kaminet_key="ka-fake")
     assert calls == [
-        ("input", "uncensoredlabs.dev"), ("input", "api.unleashedapi.com"), ("input", "ai.kaminet.xyz"),
+        ("input", "uncensoredlabs.dev"), ("input", "ai.kaminet.xyz"),
         ("draft", "uncensoredlabs.dev"), ("draft", "ai.kaminet.xyz"),
         ("output", "uncensoredlabs.dev"), ("output", "ai.kaminet.xyz"),
     ]
@@ -2930,3 +2939,32 @@ def test_chime_in_skips_busy_limiter_and_uses_shared_slots_for_both_safety_check
     expected = [(-1, answer)] if verdict == "0" else []
     assert dispatch(reply, messages(), boundary_api=check) == expected
     assert calls == ["input", "draft", "output"]
+
+
+@pytest.mark.parametrize("freepi_fails", [False, True])
+def test_guards_and_summary_leave_unleashed_to_the_reply(dispatch, monkeypatch, freepi_fails):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    stages = []
+
+    def api(request):
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        stage = {BOUNDARY_PROMPT: "input", ANSWER_BOUNDARY_PROMPT: "output", SUMMARY_PROMPT: "summary"}.get(
+            prompt, "reply",
+        )
+        stages.append((stage, request.url.host))
+        if request.url.host == "api.freepi.ai" and (freepi_fails or stage == "reply"):
+            return httpx.Response(503)
+        if stage in {"input", "output"}:
+            return completion("0")
+        return completion("Краткое содержание." if stage == "summary" else "Улица Тестовая, 42.")
+
+    replies = dispatch(api, [make_message("чем опасен фишинг?")], freepi_token="fp-jwt", boundary_api=api,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Улица Тестовая, 42.")]
+    aux = ["api.freepi.ai", "api.unleashedapi.com"] if freepi_fails else ["api.freepi.ai"]
+    assert stages == [
+        *[("input", host) for host in aux],
+        ("reply", "api.unleashedapi.com"),
+        *[("output", host) for host in aux],
+        *[("summary", host) for host in aux],
+    ]
