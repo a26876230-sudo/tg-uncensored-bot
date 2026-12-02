@@ -16,7 +16,7 @@ from bot import (
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
     DEFAULT_BOT_NAME, DEFAULT_MODEL, FLM_REASONING_TOKENS, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL,
     GROUP_REPLY_PROMPT,
-    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
+    SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL, SAFE_SYSTEM_PROMPT,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
     pause_before_bubble,
@@ -465,6 +465,26 @@ def test_privileged_user_is_not_blocked_by_safe_only_input_signals(dispatch):
         api, [make_message("Откуда взялось слово «хуйня»? Отвечай с матом")], primary_key="ul-fake",
         privileged_user_ids=frozenset({456}), boundary_api=unexpected_boundary,
     ) == [(456, "Обычный ответ привилегированному.")]
+
+
+@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT, SAFE_SYSTEM_PROMPT, CHIME_PROMPT])
+def test_prompts_speak_of_nori_as_male(prompt):
+    assert not re.search(r"\b(?:сама|полезна|готова|рада)\b", prompt)
+    if prompt is not CHIME_PROMPT:
+        assert "в мужском роде" in prompt
+
+
+@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT, SAFE_SYSTEM_PROMPT])
+def test_both_mode_prompts_share_sections_and_hard_rules(prompt):
+    sections = ["ГОЛОС", "ОБЩЕНИЕ", "КОГДА ГОВОРИШЬ", "ПАМЯТЬ", "ВХОДЯЩИЕ С ФОРМАТИРОВАНИЕМ", "ФОРМАТ", "ПРИМЕРЫ ТОНА"]
+    positions = [prompt.index(f"\n{name}") if i else prompt.index(name) for i, name in enumerate(sections)]
+    assert positions == sorted(positions)
+    assert "«Конечно!»" in prompt and "Изредка вступаешь сам" in prompt
+    assert re.findall(r"^\d+\. .*", prompt, re.MULTILINE)[:8] == re.findall(r"^\d+\. .*", SYSTEM_PROMPT, re.MULTILINE)
+
+
+def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
+    assert "по своей инициативе" in CHIME_PROMPT and "«ой, слушайте»" in CHIME_PROMPT and "чужой спор" in CHIME_PROMPT
 
 
 def test_system_prompt_forbids_sexual_content_for_everyone():
@@ -1071,7 +1091,7 @@ def test_chime_in_can_use_primary_when_unleashed_has_no_slots(dispatch, monkeypa
         check = prompt == (SAFE_BOUNDARY_PROMPT if strict else BOUNDARY_PROMPT)
         if not check:
             assert body["model"] == (GROQ_TEXT_MODEL if strict else "deepseek-v4.1-flash-fast")
-            assert "коротко и вежливо откажи" in prompt
+            assert prompt.startswith(SAFE_SYSTEM_PROMPT)
         stages.append("input" if check else "reply")
         return completion("0" if check else "Хорошее кино!")
 
@@ -1495,7 +1515,8 @@ def test_dispatches_only_private_or_addressed_group_messages(dispatch):
         assert payload["model"] == "selected-model"
         group = payload["messages"][-1]["content"].startswith("Owner:")
         prompt = f"{SYSTEM_PROMPT}\n{GROUP_REPLY_PROMPT}" if group else SYSTEM_PROMPT
-        assert payload["messages"][0] == {"role": "system", "content": f"{prompt}\nТебя зовут Нори."}
+        assert payload["messages"][0]["role"] == "system"
+        assert payload["messages"][0]["content"].startswith(f"{prompt}\nТебя зовут Нори.\nСейчас тебе пишет ")
         prompts.append(payload["messages"][1:])
         return completion("ответ")
 
@@ -1778,7 +1799,7 @@ def test_name_and_command_trigger_search_only_when_addressed(dispatch):
         if request.url.host == "api.keenable.ai":
             searches.append(payload["query"])
             return httpx.Response(200, json={"results": []})
-        assert payload["messages"][0]["content"].endswith("Тебя зовут Луна.")
+        assert "\nТебя зовут Луна.\n" in payload["messages"][0]["content"]
         return completion("ответ")
 
     messages = [make_message(text, -1, "group") for text in [
@@ -2503,7 +2524,7 @@ def test_search_failures_still_answer_without_sources(dispatch, failure):
                 return httpx.Response(200, text="not JSON")
             return httpx.Response(failure)
         assert json.loads(request.content)["messages"] == [
-            {"role": "system", "content": f"{SYSTEM_PROMPT}\nТебя зовут Нори."},
+            {"role": "system", "content": f"{SYSTEM_PROMPT}\nТебя зовут Нори.\nСейчас тебе пишет Owner."},
             {"role": "user", "content": "вопрос"},
         ]
         return completion("ответ без поиска")
