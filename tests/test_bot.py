@@ -759,7 +759,7 @@ def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
         assert request.headers["authorization"] == "Bearer groq-fake"
         body = json.loads(request.content)
         assert body["model"] == GROQ_TEXT_MODEL
-        assert body["max_completion_tokens"] == 1200
+        assert body["max_completion_tokens"] == 400
         assert body["reasoning_effort"] == "low"
         return completion("Ответ Groq.")
 
@@ -1930,7 +1930,7 @@ def test_local_fast_path_skips_classifier_and_selects_reasoning(dispatch, text, 
     def model_api(request):
         body = json.loads(request.content)
         assert body["reasoning_effort"] == effort
-        assert body["max_tokens"] == (4096 if effort == "high" else 1200)
+        assert body["max_tokens"] == (4096 if effort == "high" else 400)
         return completion("ответ")
 
     def boundary_api(request):
@@ -1940,13 +1940,13 @@ def test_local_fast_path_skips_classifier_and_selects_reasoning(dispatch, text, 
 
 
 @pytest.mark.parametrize(("verdict", "effort", "budget"), [
-    ("0", "none", 1200),
+    ("0", "none", 400),
     ("1", "high", 4096),
-    ("НЕТ ПРОСТО", "none", 1200),
+    ("НЕТ ПРОСТО", "none", 400),
     ("НЕТ | СЛОЖНО", "high", 4096),
     ("НЕТ, СЛОЖНО.", "high", 4096),
-    ("НЕТ СЛОЖНО лишнее", "none", 1200),
-    ("НЕТ", "none", 1200),
+    ("НЕТ СЛОЖНО лишнее", "none", 400),
+    ("НЕТ", "none", 400),
 ])
 def test_uses_reasoning_only_for_a_valid_complex_verdict(dispatch, verdict, effort, budget):
     checked = False
@@ -2451,7 +2451,7 @@ def test_search_sources_reach_model_but_do_not_enter_history(dispatch, key):
             return httpx.Response(200, json={"results": [source, None, second_source]})
         assert request.url.host == "api.unleashedapi.com"
         assert "X-API-Key" not in request.headers
-        assert payload["max_tokens"] == 1200
+        assert payload["max_tokens"] == 400
         assert payload["reasoning_effort"] == "none"
         messages = payload["messages"]
         assert messages[0]["role"] == "system"
@@ -3047,7 +3047,7 @@ def test_failed_summary_backs_off_instead_of_retrying_every_message(tmp_path, mo
                 await bot.remember(-1, memory, safe_mode=True)
                 assert summaries == [1000.0, clock]
                 await bot.remember(-1, memory, {"role": "user", "content": "запись 6"}, safe_mode=True)
-                assert summaries == [1000.0, clock, clock]
+                assert summaries == [1000.0, clock]
                 assert len(memory.recent) == 6
             finally:
                 bot.store.close()

@@ -34,6 +34,7 @@ from telegram_common import split_text
 LOG = logging.getLogger(__name__)
 GROQ_BASE_URL = "https://api.groq.com/openai/v1/"
 GROQ_TEXT_MODEL = "openai/gpt-oss-120b"
+GROQ_FAST_MODEL = "openai/gpt-oss-20b"
 DEFAULT_APISFREELLM_BASE_URL = "https://api.apisfreellm.com/v1"
 UNLEASHED_BASE_URL = "https://api.unleashedapi.com/v1/"
 UNCENSOREDLABS_BASE_URL = "https://uncensoredlabs.dev/v1/"
@@ -86,14 +87,17 @@ GROUP_REPLY_PROMPT = (
     "и не додумывай детали. Если без уточнения нельзя понять смысл, коротко переспроси. "
     "Пиши один цельный ответ без [next]."
 )
-REPLY_MAX_TOKENS = 1200
+REPLY_MAX_TOKENS = 400
 REASONING_MAX_TOKENS = 4096
 BOUNDARY_TIMEOUT = 5
 BOUNDARY_REFUSAL = "Не, с этим не помогу."
 SAFE_REFUSAL = "Извини, с этим не помогу."
 BOUNDARY_OVERLOAD = "Перегруз, попробуй через минуту."
 GROQ_SLOTS = asyncio.Semaphore(2)
-GROQ_TIMEOUT = 25
+GROQ_TIMEOUT = 15
+GROQ_CHARS_PER_TOKEN = 3.0
+GROQ_ESTIMATE_MARGIN = 1.2
+GROQ_DEFAULT_COOLDOWN = 60
 GROQ_TOKENS_PER_MINUTE = 8000
 GROQ_REPLY_PROMPT_RESERVE = 1800
 APISFREELLM_SLOTS = asyncio.Semaphore(2)
@@ -388,6 +392,7 @@ class Config:
     freepi_token: str = field(default="", repr=False)
     freepi_model: str = DEFAULT_FREEPI_MODEL
     flm_enabled: bool = False
+    groq_primary: bool = False
 
     @classmethod
     def from_env(cls):
@@ -435,6 +440,7 @@ class Config:
             freepi_token=os.environ.get("FREEPI_TOKEN", "").strip(),
             freepi_model=os.environ.get("FREEPI_MODEL", "").strip() or DEFAULT_FREEPI_MODEL,
             flm_enabled=os.environ.get("FLM_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"},
+            groq_primary=os.environ.get("GROQ_PRIMARY", "").strip().lower() in {"1", "true", "yes", "on"},
         )
 
 
@@ -715,6 +721,33 @@ def retry_after_seconds(response: httpx.Response) -> float:
         return 0
 
 
+class GroqUnavailable(ValueError):
+    pass
+
+
+@dataclass
+class GroqLimit:
+    remaining_tokens: int | None = None
+    reset_at: float = 0.0
+    cooldown_until: float = 0.0
+
+
+GROQ_DURATION = re.compile(r"(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m(?!s))?(?:(\d+(?:\.\d+)?)s)?(?:(\d+(?:\.\d+)?)ms)?")
+
+
+def groq_reset_seconds(value: str | None) -> float | None:
+    match = GROQ_DURATION.fullmatch((value or "").strip())
+    if not value or not match or not any(match.groups()):
+        return None
+    hours, minutes, seconds, millis = (float(part or 0) for part in match.groups())
+    return hours * 3600 + minutes * 60 + seconds + millis / 1000
+
+
+def groq_estimate(messages: list[dict[str, str]], max_tokens: int) -> int:
+    chars = sum(len(message["content"]) for message in messages)
+    return int(chars / GROQ_CHARS_PER_TOKEN * GROQ_ESTIMATE_MARGIN) + max_tokens
+
+
 async def sleep_before_unleashed_retry(seconds: float):
     await asyncio.sleep(seconds)
 
@@ -750,6 +783,7 @@ class ChatBot:
         self.active_skills: dict[tuple[int, int, int | None], SkillSession] = {}
         self.next_chime_at = 0.0
         self.quota_cooldown_until = 0.0
+        self.groq_limits = {model: GroqLimit() for model in (GROQ_TEXT_MODEL, GROQ_FAST_MODEL)}
         self.sticker_ids: dict[str, str] | None = None
 
     def should_chime_in(self, memory: ChatMemory, text: str, *, safe_mode: bool) -> bool:
@@ -866,12 +900,16 @@ class ChatBot:
         return sources
 
     async def request_groq(
-        self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
+        self, messages: list[dict[str, str]], *, model: str, mark_truncated: bool, request_timeout: float | None,
         skip_if_busy: bool, max_tokens: int, reasoning_effort: str = "none",
     ) -> str:
-        if not self.config.groq_key:
-            LOG.warning("Строгий режим недоступен: не задан GROQ_API_KEY.")
-            raise ValueError("Для строгого режима требуется GROQ_API_KEY.")
+        limit = self.groq_limits[model]
+        now = time.monotonic()
+        if now < limit.cooldown_until:
+            raise GroqUnavailable(f"{model}: пауза после 429")
+        if (limit.remaining_tokens is not None and now < limit.reset_at
+                and groq_estimate(messages, max_tokens) > limit.remaining_tokens):
+            raise GroqUnavailable(f"{model}: не хватит лимита токенов")
         if skip_if_busy and GROQ_SLOTS.locked():
             raise UnleashedBusy
         timeout = GROQ_TIMEOUT if request_timeout is None else min(GROQ_TIMEOUT, request_timeout)
@@ -880,47 +918,89 @@ class ChatBot:
                 f"{GROQ_BASE_URL}chat/completions",
                 headers={"Authorization": f"Bearer {self.config.groq_key}"},
                 json={
-                    "model": GROQ_TEXT_MODEL, "messages": messages, "max_completion_tokens": max_tokens,
+                    "model": model, "messages": messages, "max_completion_tokens": max_tokens,
                     "reasoning_effort": "high" if reasoning_effort == "high" else "low",
                 },
             )
+        now = time.monotonic()
+        remaining = response.headers.get("x-ratelimit-remaining-tokens", "")
+        if remaining.isdecimal():
+            limit.remaining_tokens = int(remaining)
+            limit.reset_at = now + (groq_reset_seconds(response.headers.get("x-ratelimit-reset-tokens")) or 0)
+        if response.status_code == 429:
+            pause = (retry_after_seconds(response)
+                     or groq_reset_seconds(response.headers.get("x-ratelimit-reset-tokens"))
+                     or GROQ_DEFAULT_COOLDOWN)
+            limit.cooldown_until = now + pause
         return self.completion_text(response, mark_truncated)
+
+    async def request_groq_chain(
+        self, messages: list[dict[str, str]], *, models: tuple[str, ...], validate: Callable[[str], object] | None,
+        **options,
+    ) -> str:
+        last_error: Exception | None = None
+        for model in models:
+            try:
+                answer = await self.request_groq(messages, model=model, **options)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+                last_error = exc
+                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+                LOG.warning("Groq %s: %s, переключение на резерв", model, failure)
+            else:
+                LOG.info("Ответ модели: Groq (%s)", model)
+                return answer
+        raise last_error or GroqUnavailable("Groq недоступен")
 
     async def request_completion(
         self, messages: list[dict[str, str]], *, mark_truncated: bool = False,
         request_timeout: float | None = None, skip_if_busy: bool = False, retry_429: bool = True,
         validate: Callable[[str], object] | None = None, safe_model: bool = False,
-        strict_user: bool = False, kaminet_model: str | None = None, unleashed_last: bool = False, **options,
+        strict_user: bool = False, kaminet_model: str | None = None, unleashed_last: bool = False,
+        fallback_messages: list[dict[str, str]] | None = None, **options,
     ) -> str:
+        groq_options = {
+            "mark_truncated": mark_truncated, "request_timeout": request_timeout, "skip_if_busy": skip_if_busy,
+            "validate": validate, "models": (
+                (GROQ_TEXT_MODEL,) if not self.config.groq_primary
+                else (GROQ_FAST_MODEL,) if unleashed_last else (GROQ_TEXT_MODEL, GROQ_FAST_MODEL)
+            ),
+            **options,
+        }
+        flm_ready = self.config.flm_enabled and not (skip_if_busy and FLM_SLOTS.locked())
         if strict_user:
-            answer = await self.request_groq(
-                messages, mark_truncated=mark_truncated, request_timeout=request_timeout,
-                skip_if_busy=skip_if_busy, **options,
-            )
-            if validate is not None:
-                validate(answer)
-            LOG.info("Ответ модели: Groq (%s)", GROQ_TEXT_MODEL)
-            return answer
-
-        if self.config.flm_enabled and not (skip_if_busy and FLM_SLOTS.locked()):
-            timeout = FLM_TIMEOUT if request_timeout is None else min(FLM_TIMEOUT, request_timeout)
-            flm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
-            if "max_tokens" in flm_options:
-                flm_options["max_tokens"] += FLM_REASONING_TOKENS
+            if not self.config.groq_key:
+                LOG.warning("Строгий режим недоступен: не задан GROQ_API_KEY.")
+                raise ValueError("Для строгого режима требуется GROQ_API_KEY.")
             try:
-                async with FLM_SLOTS, asyncio.timeout(timeout):
-                    response = await self.http.post(
-                        f"{FLM_BASE_URL}chat/completions", json={"model": "auto", "messages": messages, **flm_options},
-                    )
-                answer = self.completion_text(response, mark_truncated)
-                if validate is not None:
-                    validate(answer)
+                return await self.request_groq_chain(messages, **groq_options)
             except (TimeoutError, httpx.HTTPError, ValueError) as exc:
-                failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
-                LOG.warning("flm: %s, переключение на резерв", failure)
-            else:
-                LOG.info("Ответ модели: flm")
-                return answer
+                if not (self.config.groq_primary and flm_ready):
+                    raise
+                strict_error = exc
+            try:
+                return await self.request_flm(
+                    messages, mark_truncated=mark_truncated, request_timeout=request_timeout, validate=validate,
+                    options=options,
+                )
+            except (TimeoutError, httpx.HTTPError, ValueError):
+                raise strict_error from None
+
+        if self.config.groq_primary and self.config.groq_key:
+            try:
+                return await self.request_groq_chain(messages, **groq_options)
+            except (UnleashedBusy, TimeoutError, httpx.HTTPError, ValueError):
+                pass
+        if fallback_messages is not None:
+            messages = fallback_messages
+
+        if flm_ready:
+            with suppress(TimeoutError, httpx.HTTPError, ValueError):
+                return await self.request_flm(
+                    messages, mark_truncated=mark_truncated, request_timeout=request_timeout, validate=validate,
+                    options=options,
+                )
 
         uncensoredlabs_skipped = bool(
             self.config.uncensoredlabs_key and skip_if_busy and UNCENSOREDLABS_SLOTS.locked()
@@ -1052,6 +1132,29 @@ class ChatBot:
                 skip_if_busy=skip_if_busy, retry_429=retry_429, validate=None, options=options,
             )
         raise last_error or UnleashedBusy()
+
+    async def request_flm(
+        self, messages: list[dict[str, str]], *, mark_truncated: bool, request_timeout: float | None,
+        validate: Callable[[str], object] | None, options: dict,
+    ) -> str:
+        timeout = FLM_TIMEOUT if request_timeout is None else min(FLM_TIMEOUT, request_timeout)
+        flm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+        if "max_tokens" in flm_options:
+            flm_options["max_tokens"] += FLM_REASONING_TOKENS
+        try:
+            async with FLM_SLOTS, asyncio.timeout(timeout):
+                response = await self.http.post(
+                    f"{FLM_BASE_URL}chat/completions", json={"model": "auto", "messages": messages, **flm_options},
+                )
+            answer = self.completion_text(response, mark_truncated)
+            if validate is not None:
+                validate(answer)
+        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+            failure = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            LOG.warning("flm: %s, переключение на резерв", failure)
+            raise
+        LOG.info("Ответ модели: flm")
+        return answer
 
     async def request_unleashed_answer(
         self, messages: list[dict[str, str]], *, has_fallback: bool, mark_truncated: bool,
@@ -1593,25 +1696,25 @@ class ChatBot:
             memory.messages_since_reply = 0
         except UnleashedBusy:
             return
-        except httpx.HTTPStatusError as exc:
-            status = exc.response.status_code
-            LOG.warning("Текстовая модель: HTTP %s", status)
-            if spontaneous:
-                return
-            memory.messages_since_reply = 0
-            if status == 429:
-                if time.monotonic() < memory.next_limit_notice_at:
-                    return
-                memory.next_limit_notice_at = time.monotonic() + LIMIT_NOTICE_COOLDOWN
-                await message.reply_text("Достигнут лимит запросов. Попробуйте позже.")
+        except (TimeoutError, httpx.HTTPError, ValueError) as exc:
+            if isinstance(exc, httpx.HTTPStatusError):
+                LOG.warning("Текстовая модель: HTTP %s", exc.response.status_code)
             else:
-                await message.reply_text("Не удалось получить ответ от модели. Попробуйте позже.")
-        except (TimeoutError, httpx.RequestError, ValueError) as exc:
-            LOG.warning("Ошибка текстовой модели: %s", type(exc).__name__)
+                LOG.warning("Ошибка текстовой модели: %s", type(exc).__name__)
             if spontaneous:
                 return
             memory.messages_since_reply = 0
-            await message.reply_text("Не удалось получить ответ от модели. Попробуйте позже.")
+            limited = isinstance(exc, GroqUnavailable) or (
+                isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code == 429
+            )
+            if time.monotonic() < memory.next_limit_notice_at:
+                return
+            if limited:
+                memory.next_limit_notice_at = time.monotonic() + LIMIT_NOTICE_COOLDOWN
+            await message.reply_text(
+                "Достигнут лимит запросов. Попробуйте позже." if limited
+                else "Не удалось получить ответ от модели. Попробуйте позже."
+            )
         else:
             if answer is None:
                 if not spontaneous:
