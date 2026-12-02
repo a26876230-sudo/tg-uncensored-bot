@@ -553,6 +553,14 @@ def prose_chunks(text: str):
             yield block
 
 
+MARKDOWN_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__)(?=\S)(.+?)(?<=\S)\1(?!\w)")
+MARKDOWN_LINE_MARKER = re.compile(r"^[ \t]*(?:#{1,6}|[-*•])[ \t]+", re.MULTILINE)
+
+
+def strip_markdown(prose: str) -> str:
+    return MARKDOWN_LINE_MARKER.sub("", MARKDOWN_EMPHASIS.sub(r"\2", prose))
+
+
 def strip_inline_code(text: str) -> str:
     def unwrap(code: re.Match[str]) -> str:
         ticks = len(code["ticks"] or "")
@@ -583,11 +591,11 @@ def parse_reply(answer: str) -> TelegramReply:
     pieces = []
     start = 0
     for code in REPLY_CODE.finditer(answer):
-        prose = answer[start:code.start()]
+        prose = strip_markdown(answer[start:code.start()])
         markers.extend((start + match.start(), match) for match in REPLY_MARKER.finditer(prose))
         pieces.extend((REPLY_MARKER.sub(lambda match: "\n\n" if match[1] else "", prose), code[0]))
         start = code.end()
-    prose = answer[start:]
+    prose = strip_markdown(answer[start:])
     markers.extend((start + match.start(), match) for match in REPLY_MARKER.finditer(prose))
     pieces.append(REPLY_MARKER.sub(lambda match: "\n\n" if match[1] else "", prose))
     first = markers[0][1] if len(markers) == 1 and not answer[:markers[0][0]].strip() else None

@@ -3192,3 +3192,13 @@ def test_summary_waits_for_a_batch_and_reply_sees_every_unsummarized_message(tmp
                 bot.store.close()
 
     asyncio.run(run())
+
+
+def test_reply_drops_markdown_emphasis_and_list_markers_outside_code():
+    raw = "## Фильмы\n**Совет:** глянь эти:\n- Амели\n* Паразиты\n• Море\n\n```\n- оставить **как есть**\n```"
+    assert parse_reply(raw).bubbles == (
+        "Фильмы\nСовет: глянь эти:\nАмели\nПаразиты\nМоре\n\n```\n- оставить **как есть**\n```",
+    )
+    assert parse_reply("2 * 3 = 6, а *звёздочка* и a__b__c остаются").bubbles == (
+        "2 * 3 = 6, а *звёздочка* и a__b__c остаются",
+    )
