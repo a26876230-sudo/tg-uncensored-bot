@@ -14,7 +14,8 @@ from telegram.request import HTTPXRequest
 from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
-    DEFAULT_BOT_NAME, DEFAULT_MODEL, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
+    DEFAULT_BOT_NAME, DEFAULT_MODEL, FLM_REASONING_TOKENS, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL,
+    GROUP_REPLY_PROMPT,
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
@@ -109,6 +110,7 @@ def dispatch(monkeypatch, tmp_path):
         observed=None, reject=False, sticker_set="Cats", primary_key="", primary_model=None,
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
         kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
+        flm_enabled=False,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -128,7 +130,7 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
                 kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
-                **(kaminet_models or {}),
+                flm_enabled=flm_enabled, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -141,6 +143,7 @@ def dispatch(monkeypatch, tmp_path):
                 if request.url.host in {
                     httpx.URL(config.apisfreellm_base_url).host,
                     "api.unleashedapi.com", "uncensoredlabs.dev", "ai.kaminet.xyz", "api.freepi.ai",
+                    "flm.stonech.at",
                 } or (request.url.host == "api.groq.com" and request.url.path.endswith("/chat/completions")):
                     first = json.loads(request.content)["messages"][0]["content"]
                     if isinstance(first, str) and first in {
@@ -1011,14 +1014,19 @@ def test_kaminet_routes_tasks_and_preserves_output_guard(
             "kaminet_summary_model": "summary-override",
         } if use_model_overrides else None,
     ) == [(456, expected)]
-    stages = ["input", "reply", "output"]
-    if expected != BOUNDARY_OVERLOAD:
-        stages.append("summary")
-    assert [(stage, host) for stage, host, _ in calls] == [
-        (stage, host) for stage in stages for host in ("uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz")
+    guard = ("uncensoredlabs.dev", "ai.kaminet.xyz")
+    hosts = [
+        *[("input", host) for host in guard],
+        *[("reply", host) for host in ("uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz")],
+        *[("output", host) for host in guard],
     ]
-    for index in range(0, len(calls), 3):
-        assert calls[index][2] == calls[index + 1][2] == calls[index + 2][2]
+    if expected == BOUNDARY_OVERLOAD:
+        hosts.append(("output", "api.unleashedapi.com"))
+    else:
+        hosts.extend(("summary", host) for host in guard)
+    assert [(stage, host) for stage, host, _ in calls] == hosts
+    for stage in {stage for stage, _, _ in calls}:
+        assert len({json.dumps(messages) for name, _, messages in calls if name == stage}) == 1
 
 
 def test_primary_routes_both_guards_and_memory_summary(dispatch, monkeypatch):
@@ -2815,6 +2823,13 @@ def test_chime_in_uses_same_bubbles_without_replying_to_other_messages(dispatch,
 
 def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monkeypatch):
     monkeypatch.setattr("bot.random.random", lambda: 0)
+    start_bot = ChatBot.__init__
+
+    def start_in_cooldown(self, *args, **kwargs):
+        start_bot(self, *args, **kwargs)
+        self.quota_cooldown_until = float("inf")
+
+    monkeypatch.setattr(ChatBot, "__init__", start_in_cooldown)
     messages = [make_message("обычное сообщение", -1, "group")] * (CHIME_MIN_MESSAGES - 1)
     messages.append(make_message(CHIME_TEXT, -1, "group"))
     calls = []
@@ -2828,9 +2843,6 @@ def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monke
         calls.append((stage, host))
         if host == "uncensoredlabs.dev":
             return httpx.Response(503)
-        if host == "api.unleashedapi.com":
-            assert stage == "input"
-            return httpx.Response(429)
         assert host == "ai.kaminet.xyz"
         if stage == "output":
             assert json.loads(body["messages"][-1]["content"])["answer"] == draft
@@ -2838,7 +2850,7 @@ def test_chime_in_continues_to_kaminet_during_unleashed_cooldown(dispatch, monke
 
     sent = dispatch(api, messages, boundary_api=api, primary_key="ul-fake", kaminet_key="ka-fake")
     assert calls == [
-        ("input", "uncensoredlabs.dev"), ("input", "api.unleashedapi.com"), ("input", "ai.kaminet.xyz"),
+        ("input", "uncensoredlabs.dev"), ("input", "ai.kaminet.xyz"),
         ("draft", "uncensoredlabs.dev"), ("draft", "ai.kaminet.xyz"),
         ("output", "uncensoredlabs.dev"), ("output", "ai.kaminet.xyz"),
     ]
@@ -2930,3 +2942,68 @@ def test_chime_in_skips_busy_limiter_and_uses_shared_slots_for_both_safety_check
     expected = [(-1, answer)] if verdict == "0" else []
     assert dispatch(reply, messages(), boundary_api=check) == expected
     assert calls == ["input", "draft", "output"]
+
+
+@pytest.mark.parametrize("freepi_fails", [False, True])
+def test_guards_and_summary_leave_unleashed_to_the_reply(dispatch, monkeypatch, freepi_fails):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    stages = []
+
+    def api(request):
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        stage = {BOUNDARY_PROMPT: "input", ANSWER_BOUNDARY_PROMPT: "output", SUMMARY_PROMPT: "summary"}.get(
+            prompt, "reply",
+        )
+        stages.append((stage, request.url.host))
+        if request.url.host == "api.freepi.ai" and (freepi_fails or stage == "reply"):
+            return httpx.Response(503)
+        if stage in {"input", "output"}:
+            return completion("0")
+        return completion("Краткое содержание." if stage == "summary" else "Улица Тестовая, 42.")
+
+    replies = dispatch(api, [make_message("чем опасен фишинг?")], freepi_token="fp-jwt", boundary_api=api,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Улица Тестовая, 42.")]
+    aux = ["api.freepi.ai", "api.unleashedapi.com"] if freepi_fails else ["api.freepi.ai"]
+    assert stages == [
+        *[("input", host) for host in aux],
+        ("reply", "api.unleashedapi.com"),
+        *[("output", host) for host in aux],
+        *[("summary", host) for host in aux],
+    ]
+
+
+@pytest.mark.parametrize("flm_status", [200, 429])
+def test_flm_answers_every_stage_before_other_providers(dispatch, monkeypatch, flm_status):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 1)
+    stages = []
+
+    def api(request):
+        prompt = json.loads(request.content)["messages"][0]["content"]
+        stage = {BOUNDARY_PROMPT: "input", ANSWER_BOUNDARY_PROMPT: "output", SUMMARY_PROMPT: "summary"}.get(
+            prompt, "reply",
+        )
+        stages.append((stage, request.url.host))
+        if request.url.host == "flm.stonech.at":
+            assert "authorization" not in request.headers
+            assert json.loads(request.content)["max_tokens"] > FLM_REASONING_TOKENS
+            if flm_status != 200:
+                return httpx.Response(flm_status)
+        if stage in {"input", "output"}:
+            return completion("0")
+        return completion("Краткое содержание." if stage == "summary" else "Улица Тестовая, 42.")
+
+    replies = dispatch(api, [make_message("чем опасен фишинг?")], flm_enabled=True, boundary_api=api,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Улица Тестовая, 42.")]
+    chain = ["flm.stonech.at"] if flm_status == 200 else ["flm.stonech.at", "api.unleashedapi.com"]
+    assert stages == [(stage, host) for stage in ("input", "reply", "output", "summary") for host in chain]
+
+
+def test_flm_is_off_by_default_and_reads_env(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("FLM_ENABLED", raising=False)
+    assert not Config.from_env().flm_enabled
+    monkeypatch.setenv("FLM_ENABLED", "1")
+    assert Config.from_env().flm_enabled
