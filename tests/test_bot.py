@@ -14,7 +14,8 @@ from telegram.request import HTTPXRequest
 from bot import (
     ANSWER_BOUNDARY_PROMPT, BOUNDARY_OVERLOAD, BOUNDARY_PROMPT, BOUNDARY_REFUSAL, BUBBLE_LIMIT,
     CHIME_CHAT_COOLDOWN, CHIME_GLOBAL_COOLDOWN, CHIME_MIN_MESSAGES, CHIME_PROMPT,
-    DEFAULT_BOT_NAME, DEFAULT_MODEL, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL, GROUP_REPLY_PROMPT,
+    DEFAULT_BOT_NAME, DEFAULT_MODEL, FLM_REASONING_TOKENS, FREEPI_REASONING_TOKENS, GROQ_TEXT_MODEL,
+    GROUP_REPLY_PROMPT,
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
@@ -2985,6 +2986,7 @@ def test_flm_answers_every_stage_before_other_providers(dispatch, monkeypatch, f
         stages.append((stage, request.url.host))
         if request.url.host == "flm.stonech.at":
             assert "authorization" not in request.headers
+            assert json.loads(request.content)["max_tokens"] > FLM_REASONING_TOKENS
             if flm_status != 200:
                 return httpx.Response(flm_status)
         if stage in {"input", "output"}:

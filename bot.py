@@ -106,6 +106,7 @@ FREEPI_TIMEOUT = 10
 FREEPI_REASONING_TOKENS = 512
 FLM_SLOTS = asyncio.Semaphore(4)
 FLM_TIMEOUT = 15
+FLM_REASONING_TOKENS = 512
 UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
@@ -900,6 +901,8 @@ class ChatBot:
         if self.config.flm_enabled and not (skip_if_busy and FLM_SLOTS.locked()):
             timeout = FLM_TIMEOUT if request_timeout is None else min(FLM_TIMEOUT, request_timeout)
             flm_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            if "max_tokens" in flm_options:
+                flm_options["max_tokens"] += FLM_REASONING_TOKENS
             try:
                 async with FLM_SLOTS, asyncio.timeout(timeout):
                     response = await self.http.post(
