@@ -10,6 +10,7 @@ from collections import deque
 from collections.abc import Callable
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from email.utils import parsedate_to_datetime
 from itertools import chain, islice
 from pathlib import Path
@@ -19,7 +20,7 @@ import httpx
 from dotenv import load_dotenv
 from groq import AsyncGroq
 from telegram import LinkPreviewOptions, Message, Update
-from telegram.constants import ChatAction, ChatType, MessageEntityType, StickerType
+from telegram.constants import ChatAction, ChatType, MessageEntityType, MessageOriginType, StickerType
 from telegram.error import TelegramError
 from telegram.ext import Application, ContextTypes, Defaults, MessageHandler, filters
 
@@ -125,6 +126,10 @@ SEARCH_TIMEOUT = 4
 SEARCH_LIMIT = 5
 TYPING_INTERVAL = 4
 BUBBLE_LIMIT = 280
+# Telegram clients split text over 4096 characters into consecutive messages.
+SPLIT_MESSAGE_LENGTH = 4000
+INPUT_SETTLE_SECONDS = 1.5
+FORWARD_FOLLOW_UP_SECONDS = 5
 MAX_BUBBLES = 3
 DEFAULT_STICKER_SET = "Pusheen"
 REACTIONS = ("👍", "❤️", "🔥", "😂", "👏", "🎉")
@@ -458,6 +463,34 @@ class AddressedQuery:
     skill_command: str | None = None
 
 
+@dataclass
+class PendingInput:
+    message: Message
+    parts: list[Message] = field(default_factory=list)
+
+    def accepts(self, message: Message) -> bool:
+        if not message.text or NORI_COMMAND.fullmatch(message.text) or SKILL_COMMAND.fullmatch(message.text):
+            return False
+        last = self.parts[-1] if self.parts else self.message
+        return bool(message.forward_origin) or len(last.text) >= SPLIT_MESSAGE_LENGTH
+
+
+def forward_author(message: Message) -> str:
+    origin = message.forward_origin
+    if origin.type == MessageOriginType.USER:
+        return origin.sender_user.full_name
+    if origin.type == MessageOriginType.HIDDEN_USER:
+        return origin.sender_user_name
+    chat = origin.sender_chat if origin.type == MessageOriginType.CHAT else origin.chat
+    return chat.effective_name or "неизвестного автора"
+
+
+def unwrap_forward(message: Message, text: str) -> str:
+    if not message.forward_origin:
+        return text
+    return f"[Переслано от {forward_author(message)}]\n{text}"
+
+
 @dataclass(frozen=True)
 class SkillTurn:
     request: MemoryEntry
@@ -744,6 +777,9 @@ class ChatBot:
         self.store = MemoryStore(config.db_path)
         self.memories = self.store.load()
         self.active_skills: dict[tuple[int, int, int | None], SkillSession] = {}
+        self.pending_inputs: dict[tuple[int, int, int | None], PendingInput] = {}
+        self.addressed_at: dict[tuple[int, int, int | None], datetime] = {}
+        self.turn = asyncio.Lock()
         self.next_chime_at = 0.0
         self.quota_cooldown_until = 0.0
         self.sticker_ids: dict[str, str] | None = None
@@ -1347,7 +1383,7 @@ class ChatBot:
         if private and not skill_command:
             return command_query or AddressedQuery(query)
         if message.forward_origin:
-            return AddressedQuery(query) if private or replied_to_bot else None
+            return AddressedQuery(query) if private or replied_to_bot or self.follows_address(message) else None
         entities = message.entities if message.text else message.caption_entities
         literals = tuple(entity for entity in entities if entity.type in NON_ADDRESS_TYPES)
 
@@ -1382,6 +1418,19 @@ class ChatBot:
                 if not overlaps_entities(start, end, ignored_names):
                     return AddressedQuery(query)
         return None
+
+    @staticmethod
+    def input_scope(message: Message) -> tuple[int, int, int | None] | None:
+        if message.sender_chat or not message.from_user:
+            return None
+        topic_id = message.message_thread_id if message.is_topic_message else None
+        return message.chat.id, message.from_user.id, topic_id
+
+    def follows_address(self, message: Message) -> bool:
+        addressed_at = self.addressed_at.get(self.input_scope(message))
+        return addressed_at is not None and (
+            timedelta(0) <= message.date - addressed_at <= timedelta(seconds=FORWARD_FOLLOW_UP_SECONDS)
+        )
 
     def person_fact_text(self, message: Message, text: str, username: str) -> str:
         entities = message.entities if message.text else message.caption_entities
@@ -1490,6 +1539,42 @@ class ChatBot:
             return
         text = message.text or message.caption or ""
         address = self.addressed_query(message, text, context.bot.id, context.bot.username)
+        scope = self.input_scope(message)
+        if scope is not None and not self.config.maintenance_text:
+            pending = self.pending_inputs.get(scope)
+            if pending is not None and pending.accepts(message):
+                pending.parts.append(message)
+                return
+            if address is not None and address.skill_command is None:
+                if not message.forward_origin:
+                    self.addressed_at[scope] = message.date
+                if message.text and (message.forward_origin or len(message.text) >= SPLIT_MESSAGE_LENGTH):
+                    pending = self.pending_inputs[scope] = PendingInput(message)
+                    context.application.create_task(self.respond_when_settled(scope, pending, address, context), update)
+                    return
+        async with self.turn:
+            await self.respond(message, address, (), context)
+
+    async def respond_when_settled(
+        self, scope: tuple[int, int, int | None], pending: PendingInput, address: AddressedQuery,
+        context: ContextTypes.DEFAULT_TYPE,
+    ):
+        try:
+            received = -1
+            while received != len(pending.parts):
+                received = len(pending.parts)
+                await asyncio.sleep(INPUT_SETTLE_SECONDS)
+        finally:
+            del self.pending_inputs[scope]
+        async with self.turn:
+            await self.respond(pending.message, address, tuple(pending.parts), context)
+
+    async def respond(
+        self, message: Message, address: AddressedQuery | None, parts: tuple[Message, ...],
+        context: ContextTypes.DEFAULT_TYPE,
+    ):
+        group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
+        text = message.text or message.caption or ""
         query = address.text if address is not None else None
         if self.config.maintenance_text:
             if query is not None:
@@ -1531,6 +1616,11 @@ class ChatBot:
         if user and not message.forward_origin and skill_session is None:
             fact_text = self.person_fact_text(message, text, context.bot.username)
             self.store.remember_person(chat_id, user.id, user.full_name, fact_text)
+        if message.forward_origin or parts:
+            rest = "".join(f"\n{unwrap_forward(part, part.text)}" for part in parts)
+            text = unwrap_forward(message, text) + rest
+            if query:
+                query = unwrap_forward(message, query) + rest
         sender = message.sender_chat.title if message.sender_chat else None
         if not sender:
             sender = message.from_user.full_name if message.from_user else "Участник"
@@ -1560,6 +1650,8 @@ class ChatBot:
         )
         content = f"{sender}: {prompt}" if group else prompt
         quote = message.quote.text if message.quote else (replied.text or replied.caption if replied else None)
+        if quote and replied and replied.forward_origin:
+            quote = unwrap_forward(replied, quote)
         if quote:
             content += f"\n\nЦитата из сообщения, на которое отвечают:\n{quote}"
         latest = {"role": "user", "content": content}
