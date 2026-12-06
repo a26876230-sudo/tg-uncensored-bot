@@ -2529,8 +2529,12 @@ def test_model_reply_does_not_get_a_sources_block_or_link_preview(dispatch):
     assert dispatch(api, [make_message("вопрос")], search_enabled=True) == [(456, text)]
 
 
-def test_reply_drops_a_leading_self_name_label(dispatch):
-    assert dispatch(lambda request: completion("Нори: Здорово, чё как?"), [make_message("ку")]) == [(456, "Здорово, чё как?")]
+@pytest.mark.parametrize(("answer", "sent"), [
+    ("Нори: Здорово, чё как?", "Здорово, чё как?"),
+    ("Нори: Привет, Маша.\nМаша: Ну привет.", "Нори: Привет, Маша.\nМаша: Ну привет."),
+])
+def test_reply_drops_a_leading_self_name_label_but_not_a_dialogue(dispatch, answer, sent):
+    assert dispatch(lambda request: completion(answer), [make_message("ку")]) == [(456, sent)]
 
 
 @pytest.mark.parametrize("failure", [429, "timeout", "invalid JSON"])

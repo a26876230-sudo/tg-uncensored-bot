@@ -685,6 +685,9 @@ def bubble_chunks(text: str):
     yield from ((strip_inline_code(part), False) for part in prose_chunks(text[start:]))
 
 
+SPEAKER_LABEL_LINE = re.compile(r"^[ \t]*[^\W\d_][\w-]{0,30}[ \t]*:", re.MULTILINE)
+
+
 def parse_reply(answer: str) -> TelegramReply:
     markers = []
     pieces = []
@@ -1592,7 +1595,10 @@ class ChatBot:
                 return None
             if verdict[0]:
                 return None if spontaneous else refusal
-        return self.self_name_prefix.sub("", answer, count=1)
+        label = self.self_name_prefix.match(answer)
+        if label and not SPEAKER_LABEL_LINE.search(answer, label.end()):
+            answer = answer[label.end():]
+        return answer
 
     async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
         recent = deque(chain(memory.recent, messages))
