@@ -492,6 +492,15 @@ def test_both_mode_prompts_share_sections_and_hard_rules(prompt):
     assert re.findall(r"^\d+\. .*", prompt, re.MULTILINE)[:8] == re.findall(r"^\d+\. .*", SYSTEM_PROMPT, re.MULTILINE)
 
 
+@pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
+def test_every_prompt_keeps_small_talk_lively(name):
+    import bot
+
+    prompt = getattr(bot, name)
+    assert "«ку», «чо», «ау»" in prompt and "Значения слов не объясняй" in prompt
+    assert "«чем могу помочь?»" in prompt and "сразу советуй конкретное" in prompt and "«Нори:»" in prompt
+
+
 def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
     assert "по своей инициативе" in CHIME_PROMPT and "«ой, слушайте»" in CHIME_PROMPT and "чужой спор" in CHIME_PROMPT
 
@@ -2518,6 +2527,14 @@ def test_model_reply_does_not_get_a_sources_block_or_link_preview(dispatch):
         return completion(text)
 
     assert dispatch(api, [make_message("вопрос")], search_enabled=True) == [(456, text)]
+
+
+@pytest.mark.parametrize(("answer", "sent"), [
+    ("Нори: Здорово, чё как?", "Здорово, чё как?"),
+    ("Нори: Привет, Маша.\nМаша: Ну привет.", "Нори: Привет, Маша.\nМаша: Ну привет."),
+])
+def test_reply_drops_a_leading_self_name_label_but_not_a_dialogue(dispatch, answer, sent):
+    assert dispatch(lambda request: completion(answer), [make_message("ку")]) == [(456, sent)]
 
 
 @pytest.mark.parametrize("failure", [429, "timeout", "invalid JSON"])
