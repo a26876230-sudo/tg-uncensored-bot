@@ -2513,6 +2513,15 @@ def test_search_sources_reach_model_but_do_not_enter_history(dispatch, key):
     ]
 
 
+@pytest.mark.parametrize("text", ["ку", "Чо?", "ау", "живой?", "Нори, ты тут?"])
+def test_small_talk_skips_web_search(dispatch, text):
+    def api(request):
+        assert request.url.host != "api.keenable.ai"
+        return completion("Здорово")
+
+    assert dispatch(api, [make_message(text)], search_enabled=True) == [(456, "Здорово")]
+
+
 def test_model_reply_does_not_get_a_sources_block_or_link_preview(dispatch):
     source = {"title": "Источник", "url": "https://example.com/source", "snippet": "выдержка"}
     text = "Ответ модели с просочившейся ссылкой https://example.net/leak"
