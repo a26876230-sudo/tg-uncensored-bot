@@ -501,6 +501,26 @@ def test_every_prompt_keeps_small_talk_lively(name):
     assert "«чем могу помочь?»" in prompt and "сразу советуй конкретное" in prompt and "«Нори:»" in prompt
 
 
+@pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
+def test_every_prompt_stops_waiting_for_tasks(name):
+    import bot
+
+    prompt = getattr(bot, name)
+    assert "не ждёшь задач" in prompt and "«если ещё что — пиши»" in prompt and "«если есть вопрос — кидай»" in prompt
+
+
+@pytest.mark.parametrize(("name", "swears"), [
+    ("SYSTEM_PROMPT", True), ("FALLBACK_SYSTEM_PROMPT", True),
+    ("SAFE_SYSTEM_PROMPT", False), ("SAFE_FALLBACK_SYSTEM_PROMPT", False),
+])
+def test_only_trusted_prompts_swear(name, swears):
+    import bot
+
+    prompt = getattr(bot, name)
+    assert ("со сленгом и матом" in prompt) is swears
+    assert ("без мата" in prompt.casefold()) is not swears
+
+
 def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
     assert "по своей инициативе" in CHIME_PROMPT and "«ой, слушайте»" in CHIME_PROMPT and "чужой спор" in CHIME_PROMPT
 
