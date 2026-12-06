@@ -103,6 +103,7 @@ def dispatch(monkeypatch, tmp_path):
         await asyncio.sleep(0)
 
     monkeypatch.setattr("bot.pause_before_bubble", skip_pause)
+    monkeypatch.setattr("bot.INPUT_SETTLE_SECONDS", 0.05)
 
     def run(
         model_api, messages, model=DEFAULT_MODEL, *, search_enabled=False, keenable_key="", name=DEFAULT_BOT_NAME,
@@ -159,6 +160,7 @@ def dispatch(monkeypatch, tmp_path):
                 for index, message in enumerate(messages):
                     data = {"update_id": index, "message": message}
                     await application.process_update(Update.de_json(data, application.bot))
+                await asyncio.gather(*asyncio.all_tasks() - {asyncio.current_task()})
             await application.post_shutdown(application)
 
         asyncio.run(process())
@@ -3032,6 +3034,74 @@ def test_flm_is_off_by_default_and_reads_env(monkeypatch):
     assert not Config.from_env().flm_enabled
     monkeypatch.setenv("FLM_ENABLED", "1")
     assert Config.from_env().flm_enabled
+
+
+FORWARD = {"type": "user", "date": 1, "sender_user": {"id": 789, "is_bot": False, "first_name": "Маша"}}
+
+
+def user_requests(seen):
+    def model_api(request):
+        seen.append(json.loads(request.content)["messages"][-1]["content"])
+        return completion("понял")
+    return model_api
+
+
+@pytest.mark.parametrize("origin, author", [
+    (FORWARD, "Маша"),
+    ({"type": "hidden_user", "date": 1, "sender_user_name": "Скрытый Автор"}, "Скрытый Автор"),
+    ({"type": "channel", "date": 1, "message_id": 7, "chat": {"id": -100, "type": "channel", "title": "Новости"}}, "Новости"),
+    ({"type": "chat", "date": 1, "sender_chat": {"id": -200, "type": "supergroup", "title": "Команда"}}, "Команда"),
+])
+def test_forward_reaches_the_model_with_the_original_author(dispatch, origin, author):
+    seen = []
+    assert dispatch(user_requests(seen), [make_message("Завтра созвон в десять.", forward_origin=origin)]) == [(456, "понял")]
+    assert seen == [f"[Переслано от {author}]\nЗавтра созвон в десять."]
+
+
+def test_forwards_sent_together_get_one_reply_covering_all_of_them(dispatch):
+    seen = []
+    assert dispatch(user_requests(seen), [
+        make_message("Первый блок.", forward_origin=FORWARD),
+        make_message("Второй блок.", forward_origin=FORWARD),
+    ]) == [(456, "понял")]
+    assert seen == ["[Переслано от Маша]\nПервый блок.\n[Переслано от Маша]\nВторой блок."]
+
+
+def test_reply_to_a_forward_quotes_its_original_author(dispatch):
+    seen = []
+    forwarded = make_message("Завтра созвон в десять.", -1, "group", forward_origin=FORWARD)
+    assert dispatch(user_requests(seen), [
+        make_message("Нори, что думаешь?", -1, "group", reply_to_message=forwarded),
+    ]) == [(-1, "понял")]
+    assert seen[0].endswith("[Переслано от Маша]\nЗавтра созвон в десять.")
+
+
+def test_group_forward_right_after_the_senders_address_is_answered(dispatch):
+    seen = []
+    other = {**USER, "id": 999, "first_name": "Гость"}
+    assert dispatch(user_requests(seen), [
+        make_message("Нори, привет", -1, "group", date=10),
+        make_message("Поздняя пересылка.", -1, "group", date=90, forward_origin=FORWARD),
+        make_message("Нори, глянь", -1, "group", date=100),
+        make_message("Чужая пересылка.", -1, "group", date=101, forward_origin=FORWARD, **{"from": other}),
+        make_message("Бриф: что доработать.", -1, "group", date=102, forward_origin=FORWARD),
+    ]) == [(-1, "понял")] * 3
+    assert seen == ["Owner: Нори, привет", "Owner: Нори, глянь", "Owner: [Переслано от Маша]\nБриф: что доработать."]
+
+
+@pytest.mark.parametrize("privileged", [True, False])
+@pytest.mark.parametrize("chat_id, chat_type, address", [(456, "private", ""), (-1, "group", "Нори, ")])
+def test_message_split_by_telegram_is_answered_whole(dispatch, privileged, chat_id, chat_type, address):
+    seen = []
+    head = "п" * 4096
+    tail = "хвост брифа"
+    assert dispatch(user_requests(seen), [
+        make_message("Старая реплика.", chat_id, chat_type),
+        make_message(address + head, chat_id, chat_type),
+        make_message(tail, chat_id, chat_type),
+    ], privileged_user_ids=frozenset() if privileged else frozenset({1}))[-1] == (chat_id, "понял")
+    assert seen[-1].endswith(f"{head}\n{tail}")
+    assert len(seen) == (2 if chat_type == "private" else 1)
 
 
 def test_rate_limit_notice_is_posted_once_per_chat_while_limited(dispatch, monkeypatch):
