@@ -903,6 +903,7 @@ class ChatBot:
         self.speech = VoiceSynthesizer(http, config.db_path.parent / "voice")
         name = re.escape(config.name)
         self.name_pattern = re.compile(rf"(?<!\w){re.escape(config.name.casefold())}(?!\w)")
+        self.self_name_prefix = re.compile(rf"\A\s*{name}\s*:\s*", re.IGNORECASE)
         self.name_address_patterns = (
             re.compile(rf"^[ \t]*({name})(?=[ \t]*[,!?:…–—]|\s*\Z)", re.IGNORECASE | re.MULTILINE),
             re.compile(rf",[ \t]*({name})(?=[ \t]*[!?]+[ \t]*$)", re.IGNORECASE | re.MULTILINE),
@@ -1591,7 +1592,7 @@ class ChatBot:
                 return None
             if verdict[0]:
                 return None if spontaneous else refusal
-        return answer
+        return self.self_name_prefix.sub("", answer, count=1)
 
     async def remember(self, chat_id: int, memory: ChatMemory, *messages: MemoryEntry, safe_mode: bool = False):
         recent = deque(chain(memory.recent, messages))
