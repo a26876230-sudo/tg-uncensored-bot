@@ -1862,10 +1862,14 @@ def test_search_runs_only_when_asked(dispatch):
 
     messages = [make_message(text) for text in [
         "Привет, Нори!", "ку", "Привет, какой курс биткоина сегодня?", "Загугли курс биткоина",
-        "найди в интернете отзывы", "Поищи, @chat_bot, новости",
+        "найди в интернете отзывы", "Поищи, @chat_bot, новости", "Найди онлайн расписание поездов",
+        "не гугли, просто скажи", "Чем google лучше яндекса?",
     ]]
-    assert dispatch(api, messages, search_enabled=True) == [(456, "ответ")] * 6
-    assert searches == ["Загугли курс биткоина", "найди в интернете отзывы", "Поищи, @chat_bot, новости"]
+    assert dispatch(api, messages, search_enabled=True) == [(456, "ответ")] * 9
+    assert searches == [
+        "Загугли курс биткоина", "найди в интернете отзывы", "Поищи, @chat_bot, новости",
+        "Найди онлайн расписание поездов",
+    ]
 
 
 def test_refreshes_typing_while_waiting_for_completion(dispatch, monkeypatch):
