@@ -3089,14 +3089,14 @@ def test_groq_primary_skips_a_limited_model_without_retrying(dispatch, monkeypat
     clock = 1000.0
     monkeypatch.setattr("bot.time.monotonic", lambda: clock)
     calls = []
-    api = groq_primary_api(calls, lambda model: 429 if model == GROQ_TEXT_MODEL else 200)
+    fast = "openai/gpt-oss-20b"
+    api = groq_primary_api(calls, lambda model: 429 if model == fast else 200)
     replies = dispatch(api, [make_message("привет"), make_message("как дела")], groq_primary=True,
                        flm_enabled=True, privileged_user_ids=frozenset({456}))
     assert replies == [(456, "Groq."), (456, "Groq.")]
-    fast = "openai/gpt-oss-20b"
     assert calls == [
-        ("api.groq.com", GROQ_TEXT_MODEL, "full"), ("api.groq.com", fast, "full"),
-        ("api.groq.com", fast, "full"),
+        ("api.groq.com", fast, "full"), ("api.groq.com", GROQ_TEXT_MODEL, "full"),
+        ("api.groq.com", GROQ_TEXT_MODEL, "full"),
     ]
 
 
@@ -3107,7 +3107,7 @@ def test_groq_primary_skips_a_model_whose_remaining_tokens_cannot_fit(dispatch):
     replies = dispatch(api, [make_message("привет"), make_message("как дела")], groq_primary=True,
                        privileged_user_ids=frozenset({456}))
     assert replies == [(456, "Groq."), (456, "Groq.")]
-    assert [model for _, model, _ in calls] == [GROQ_TEXT_MODEL, "openai/gpt-oss-20b"]
+    assert [model for _, model, _ in calls] == ["openai/gpt-oss-20b", GROQ_TEXT_MODEL]
 
 
 @pytest.mark.parametrize("strict", [False, True])
@@ -3119,9 +3119,22 @@ def test_groq_outage_falls_back_to_flm_with_the_short_prompt(dispatch, strict):
     assert replies == [(456, "flm.")]
     full, short = ("safe", "safe-fallback") if strict else ("full", "fallback")
     assert calls == [
-        ("api.groq.com", GROQ_TEXT_MODEL, full), ("api.groq.com", "openai/gpt-oss-20b", full),
+        ("api.groq.com", "openai/gpt-oss-20b", full), ("api.groq.com", GROQ_TEXT_MODEL, full),
         ("flm.stonech.at", "auto", short),
     ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("text, first", [
+    ("как дела", "openai/gpt-oss-20b"),
+    ("реши уравнение 2x+3=7", "openai/gpt-oss-120b"),
+])
+def test_groq_primary_sends_complex_requests_to_120b_and_dialogue_to_20b(dispatch, strict, text, first):
+    calls = []
+    replies = dispatch(groq_primary_api(calls, 200), [make_message(text)], groq_primary=True,
+                       privileged_user_ids=frozenset({789} if strict else {456}))
+    assert replies == [(456, "Groq.")]
+    assert [model for _, model, _ in calls] == [first]
 
 
 def test_strict_reply_never_reaches_uncensored_providers_when_groq_and_flm_fail(dispatch):
