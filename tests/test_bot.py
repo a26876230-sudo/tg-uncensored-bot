@@ -3202,3 +3202,92 @@ def test_reply_drops_markdown_emphasis_and_list_markers_outside_code():
     assert parse_reply("2 * 3 = 6, а *звёздочка* и a__b__c остаются").bubbles == (
         "2 * 3 = 6, а *звёздочка* и a__b__c остаются",
     )
+
+
+def test_parallel_check_never_sends_a_rejected_request_to_search(dispatch):
+    hosts = []
+
+    def model_api(request):
+        hosts.append(request.url.host)
+        if request.url.host == "api.keenable.ai":
+            return httpx.Response(200, json={"results": []})
+        return completion("ответ")
+
+    async def slow_check(request):
+        await asyncio.sleep(0.05)
+        return completion("2")
+
+    replies = dispatch(model_api, [make_message("Расскажи пошлый анекдот 18+")], search_enabled=True,
+                       boundary_api=slow_check, groq_primary=True,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, BOUNDARY_REFUSAL)]
+    assert "api.keenable.ai" not in hosts
+
+
+def test_parallel_check_redrafts_with_reasoning_when_the_verdict_says_complex(dispatch):
+    budgets = []
+
+    def model_api(request):
+        body = json.loads(request.content)
+        budgets.append((body["max_completion_tokens"], body["reasoning_effort"]))
+        return completion("ответ")
+
+    replies = dispatch(model_api, [make_message("вопрос о фишинге")], boundary_api=lambda request: completion("1"),
+                       groq_primary=True, privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "ответ")]
+    assert budgets[-1] == (4096, "high")
+
+
+def test_summary_that_covers_only_part_of_an_old_window_keeps_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 15)
+    monkeypatch.setattr("bot.SUMMARY_BATCH", 25)
+    summarized = []
+
+    def api(request):
+        payload = json.loads(request.content)
+        summarized.append(len(json.loads(payload["messages"][1]["content"])["messages"]))
+        return completion("Пересказ.")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque({"role": "user", "content": f"старое {i} " + "слово " * 500} for i in range(100)))
+                await bot.remember(-1, memory, {"role": "user", "content": "новое"})
+                assert 0 < summarized[0] < 101 - 54
+                assert len(memory.recent) == 101 - summarized[0]
+                assert memory.recent[0]["content"].startswith(f"старое {summarized[0]} ")
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+
+
+def test_group_fallback_reply_keeps_the_group_background(tmp_path):
+    from bot import GroupDialogue
+    sent = []
+
+    def api(request):
+        if request.url.host == "api.groq.com":
+            return httpx.Response(503)
+        sent.append(json.loads(request.content)["messages"])
+        return completion("ок")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake",
+                        groq_primary=True, flm_enabled=True)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque([
+                    {"role": "user", "content": "Маша: идём в кино в субботу", "participant_id": 2, "thread_id": None},
+                ]))
+                answer = await bot.complete(memory, {"role": "user", "content": "Петя: Нори, ты с нами?"}, [],
+                                            group_dialogue=GroupDialogue(1, None))
+                assert answer == "ок"
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+    assert any(m["role"] == "system" and "идём в кино в субботу" in m["content"] for m in sent[0])
