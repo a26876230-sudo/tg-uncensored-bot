@@ -19,7 +19,7 @@ from bot import (
     SAFE_ANSWER_BOUNDARY_PROMPT, SAFE_BOUNDARY_PROMPT, SAFE_REFUSAL,
     SEARCH_NOTE, SUMMARY_PROMPT, SYSTEM_PROMPT,
     ChatBot, ChatMemory, Config, GroupDialogue, TelegramReply, build_application, looks_like_symbol_art, parse_reply,
-    LIMIT_NOTICE_COOLDOWN, SUMMARY_RETRY_DELAY, pause_before_bubble,
+    LIMIT_NOTICE_COOLDOWN, SUMMARY_RETRY_DELAY, UnleashedBusy, pause_before_bubble,
 )
 from nori_media import VISION_MODEL
 
@@ -3323,3 +3323,28 @@ def test_group_fallback_reply_keeps_the_group_background(tmp_path):
 
 def test_reply_keeps_operators_after_inline_code():
     assert parse_reply("Умножь `x` * 3 - 1, а потом:\n- готово").bubbles == ("Умножь x * 3 - 1, а потом:\nготово",)
+
+
+def test_unleashed_last_still_respects_quota_cooldown(tmp_path):
+    hosts = []
+
+    def api(request):
+        hosts.append(request.url.host)
+        return httpx.Response(503)
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", search_enabled=False, db_path=tmp_path / "chat.sqlite3",
+                        freepi_token="fp-jwt")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            bot.quota_cooldown_until = float("inf")
+            try:
+                with pytest.raises(UnleashedBusy):
+                    await bot.request_completion(
+                        [{"role": "user", "content": "привет"}], skip_if_busy=True, unleashed_last=True,
+                    )
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+    assert hosts == ["api.freepi.ai"]

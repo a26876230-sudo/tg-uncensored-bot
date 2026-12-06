@@ -1170,8 +1170,8 @@ class ChatBot:
 
         if self.config.api_key and unleashed_last:
             return await self.request_unleashed_answer(
-                messages, has_fallback=False, mark_truncated=mark_truncated, request_timeout=request_timeout,
-                skip_if_busy=skip_if_busy, retry_429=retry_429, validate=None, options=options,
+                messages, has_fallback=True, mark_truncated=mark_truncated, request_timeout=request_timeout,
+                skip_if_busy=skip_if_busy, retry_429=retry_429, validate=validate, options=options,
             )
         raise last_error or UnleashedBusy()
 
