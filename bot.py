@@ -122,7 +122,7 @@ UNLEASHED_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_SLOTS = asyncio.Semaphore(2)
 UNCENSOREDLABS_TIMEOUT = 10
 KAMINET_SLOTS = asyncio.Semaphore(2)
-KAMINET_TIMEOUT = 10
+KAMINET_TIMEOUT = 20
 UNLEASHED_RETRY_DELAYS = (0.5, 1.0)
 UNLEASHED_RETRY_BUDGET = 4
 UNLEASHED_QUOTA_WINDOWS = ("five_hour", "weekly", "monthly")
@@ -477,6 +477,7 @@ class Config:
     privileged_user_ids: frozenset[int] = frozenset()
     maintenance_text: str = ""
     kaminet_key: str = field(default="", repr=False)
+    kaminet_base_url: str = KAMINET_BASE_URL
     kaminet_chat_model: str = DEFAULT_KAMINET_MODEL
     kaminet_boundary_model: str = DEFAULT_KAMINET_MODEL
     kaminet_summary_model: str = DEFAULT_KAMINET_MODEL
@@ -523,6 +524,7 @@ class Config:
             privileged_user_ids=frozenset(map(int, ids)) if ids else DEFAULT_PRIVILEGED_USER_IDS,
             maintenance_text=os.environ.get("NORI_MAINTENANCE_TEXT", ""),
             kaminet_key=os.environ.get("KAMINET_API_KEY", "").strip(),
+            kaminet_base_url=(os.environ.get("KAMINET_BASE_URL", "").strip() or KAMINET_BASE_URL).rstrip("/") + "/",
             kaminet_chat_model=os.environ.get("KAMINET_CHAT_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_boundary_model=os.environ.get("KAMINET_BOUNDARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
             kaminet_summary_model=os.environ.get("KAMINET_SUMMARY_MODEL", "").strip() or DEFAULT_KAMINET_MODEL,
@@ -1200,6 +1202,32 @@ class ChatBot:
                 if not has_fallback:
                     raise
 
+        if self.config.kaminet_key and not uncensoredlabs_skipped and not (skip_if_busy and KAMINET_SLOTS.locked()):
+            model = kaminet_model or self.config.kaminet_chat_model
+            timeout = KAMINET_TIMEOUT if request_timeout is None else min(KAMINET_TIMEOUT, request_timeout)
+            kaminet_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
+            try:
+                async with KAMINET_SLOTS, asyncio.timeout(timeout):
+                    response = await self.http.post(
+                        f"{self.config.kaminet_base_url}chat/completions",
+                        headers={"Authorization": f"Bearer {self.config.kaminet_key}"},
+                        json={"model": model, "messages": messages, **kaminet_options},
+                    )
+                answer = self.completion_text(response, mark_truncated)
+                if validate is not None:
+                    validate(answer)
+            except (TimeoutError, httpx.HTTPError, ValueError) as fallback_error:
+                if last_error is None:
+                    last_error = fallback_error
+                failure = (
+                    fallback_error.response.status_code if isinstance(fallback_error, httpx.HTTPStatusError)
+                    else type(fallback_error).__name__
+                )
+                LOG.warning("kaminet: %s", failure)
+            else:
+                self.answered("kaminet", model)
+                return answer
+
         apisfreellm_skipped = self.config.apisfreellm_enabled and skip_if_busy and APISFREELLM_SLOTS.locked()
         if self.config.apisfreellm_enabled and not apisfreellm_skipped:
             timeout = APISFREELLM_TIMEOUT if request_timeout is None else min(APISFREELLM_TIMEOUT, request_timeout)
@@ -1247,32 +1275,6 @@ class ChatBot:
                 LOG.warning("freepi: %s", failure)
             else:
                 self.answered("freepi")
-                return answer
-
-        if self.config.kaminet_key and not uncensoredlabs_skipped and not (skip_if_busy and KAMINET_SLOTS.locked()):
-            model = kaminet_model or self.config.kaminet_chat_model
-            timeout = KAMINET_TIMEOUT if request_timeout is None else min(KAMINET_TIMEOUT, request_timeout)
-            kaminet_options = {name: value for name, value in options.items() if name != "reasoning_effort"}
-            try:
-                async with KAMINET_SLOTS, asyncio.timeout(timeout):
-                    response = await self.http.post(
-                        f"{KAMINET_BASE_URL}chat/completions",
-                        headers={"Authorization": f"Bearer {self.config.kaminet_key}"},
-                        json={"model": model, "messages": messages, **kaminet_options},
-                    )
-                answer = self.completion_text(response, mark_truncated)
-                if validate is not None:
-                    validate(answer)
-            except (TimeoutError, httpx.HTTPError, ValueError) as fallback_error:
-                if last_error is None:
-                    last_error = fallback_error
-                failure = (
-                    fallback_error.response.status_code if isinstance(fallback_error, httpx.HTTPStatusError)
-                    else type(fallback_error).__name__
-                )
-                LOG.warning("kaminet: %s", failure)
-            else:
-                self.answered("kaminet", model)
                 return answer
 
         if self.config.api_key and unleashed_last:
