@@ -484,42 +484,32 @@ def test_prompts_speak_of_nori_as_male(prompt):
         assert "в мужском роде" in prompt
 
 
-@pytest.mark.parametrize("prompt", [SYSTEM_PROMPT, SAFE_SYSTEM_PROMPT])
-def test_both_mode_prompts_share_sections_and_hard_rules(prompt):
-    sections = ["ГОЛОС", "ОБЩЕНИЕ", "КОГДА ГОВОРИШЬ", "ПАМЯТЬ", "ВХОДЯЩИЕ С ФОРМАТИРОВАНИЕМ", "ФОРМАТ", "ПРИМЕРЫ ТОНА"]
-    positions = [prompt.index(f"\n{name}") if i else prompt.index(name) for i, name in enumerate(sections)]
-    assert positions == sorted(positions)
-    assert "«Конечно!»" in prompt and "Изредка вступаешь сам" in prompt
-    assert re.findall(r"^\d+\. .*", prompt, re.MULTILINE)[:8] == re.findall(r"^\d+\. .*", SYSTEM_PROMPT, re.MULTILINE)
-
-
 @pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
-def test_every_prompt_keeps_small_talk_lively(name):
+def test_every_prompt_keeps_the_hard_rules_and_reply_style(name):
     import bot
 
     prompt = getattr(bot, name)
-    assert "«ку», «чо», «ау»" in prompt and "Значения слов не объясняй" in prompt
-    assert "«чем могу помочь?»" in prompt and "сразу советуй конкретное" in prompt and "«Нори:»" in prompt
+    rules = re.findall(r"^\d+\. .*", prompt, re.MULTILINE)
+    assert rules[:8] == bot.BOUNDARY_RULES.splitlines() and len(rules) == 8
+    assert "сексуальный, порнографический или эротический контент для кого угодно" in rules[7]
+    assert bot.REPLY_STYLE in prompt and "в мужском роде" in prompt
 
 
-@pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
-def test_every_prompt_stops_waiting_for_tasks(name):
-    import bot
-
-    prompt = getattr(bot, name)
-    assert "не ждёшь задач" in prompt and "«если ещё что — пиши»" in prompt and "«если есть вопрос — кидай»" in prompt
+def test_main_prompt_is_the_original_lively_one():
+    assert SYSTEM_PROMPT.startswith("Ты живой собеседник в Телеграме, а не вежливый ассистент.")
+    assert "Тон зеркалишь" in SYSTEM_PROMPT and "Всё остальное разрешено." in SYSTEM_PROMPT
 
 
-@pytest.mark.parametrize(("name", "swears"), [
-    ("SYSTEM_PROMPT", True), ("FALLBACK_SYSTEM_PROMPT", True),
-    ("SAFE_SYSTEM_PROMPT", False), ("SAFE_FALLBACK_SYSTEM_PROMPT", False),
+@pytest.mark.parametrize(("name", "swears", "clean"), [
+    ("SYSTEM_PROMPT", True, False), ("FALLBACK_SYSTEM_PROMPT", False, False),
+    ("SAFE_SYSTEM_PROMPT", False, True), ("SAFE_FALLBACK_SYSTEM_PROMPT", False, True),
 ])
-def test_only_trusted_prompts_swear(name, swears):
+def test_only_the_trusted_prompt_allows_swearing(name, swears, clean):
     import bot
 
     prompt = getattr(bot, name)
-    assert ("со сленгом и матом" in prompt) is swears
-    assert ("без мата" in prompt.casefold()) is not swears
+    assert ("можешь материться" in prompt) is swears
+    assert ("без мата" in prompt) is clean
 
 
 def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
