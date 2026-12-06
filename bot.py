@@ -554,11 +554,12 @@ def prose_chunks(text: str):
 
 
 MARKDOWN_EMPHASIS = re.compile(r"(?<!\w)(\*\*|__)(?=\S)(.+?)(?<=\S)\1(?!\w)")
-MARKDOWN_LINE_MARKER = re.compile(r"^[ \t]*(?:#{1,6}|[-*•])[ \t]+", re.MULTILINE)
+MARKDOWN_LINE_MARKER = re.compile(r"(?<=\n)[ \t]*(?:#{1,6}|[-*•])[ \t]+")
 
 
-def strip_markdown(prose: str) -> str:
-    return MARKDOWN_LINE_MARKER.sub("", MARKDOWN_EMPHASIS.sub(r"\2", prose))
+def strip_markdown(prose: str, line_start: bool) -> str:
+    prose = MARKDOWN_EMPHASIS.sub(r"\2", prose)
+    return MARKDOWN_LINE_MARKER.sub("", "\n" + prose)[1:] if line_start else MARKDOWN_LINE_MARKER.sub("", prose)
 
 
 def strip_inline_code(text: str) -> str:
@@ -591,11 +592,11 @@ def parse_reply(answer: str) -> TelegramReply:
     pieces = []
     start = 0
     for code in REPLY_CODE.finditer(answer):
-        prose = strip_markdown(answer[start:code.start()])
+        prose = strip_markdown(answer[start:code.start()], not start or answer[start - 1] == "\n")
         markers.extend((start + match.start(), match) for match in REPLY_MARKER.finditer(prose))
         pieces.extend((REPLY_MARKER.sub(lambda match: "\n\n" if match[1] else "", prose), code[0]))
         start = code.end()
-    prose = strip_markdown(answer[start:])
+    prose = strip_markdown(answer[start:], not start or answer[start - 1] == "\n")
     markers.extend((start + match.start(), match) for match in REPLY_MARKER.finditer(prose))
     pieces.append(REPLY_MARKER.sub(lambda match: "\n\n" if match[1] else "", prose))
     first = markers[0][1] if len(markers) == 1 and not answer[:markers[0][0]].strip() else None
@@ -1455,15 +1456,16 @@ class ChatBot:
         if parallel_check:
             drafting = asyncio.create_task(draft())
             verdict = await self.classify_message(review_request, safe_mode=safe_mode)
-            if verdict is None or verdict[0]:
+            if verdict is None or verdict[0] or (verdict[1] and not reasoning):
                 drafting.cancel()
                 with suppress(asyncio.CancelledError, TimeoutError, httpx.HTTPError, ValueError, UnleashedBusy):
                     await drafting
-                return None if verdict is None else refusal
-            answer = await drafting
-            if verdict[1] and not reasoning:
+                if verdict is None or verdict[0]:
+                    return None if verdict is None else refusal
                 reasoning = True
                 answer = await draft()
+            else:
+                answer = await drafting
         else:
             answer = await draft()
         output = answer.casefold()

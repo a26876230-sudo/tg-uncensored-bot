@@ -3232,10 +3232,11 @@ def test_parallel_check_redrafts_with_reasoning_when_the_verdict_says_complex(di
         budgets.append((body["max_completion_tokens"], body["reasoning_effort"]))
         return completion("ответ")
 
-    replies = dispatch(model_api, [make_message("вопрос о фишинге")], boundary_api=lambda request: completion("1"),
+    replies = dispatch(model_api, [make_message("вопрос о фишинге")] * 2, boundary_api=lambda request: completion("1"),
                        groq_primary=True, privileged_user_ids=frozenset({456}))
-    assert replies == [(456, "ответ")]
-    assert budgets[-1] == (4096, "high")
+    assert replies == [(456, "ответ")] * 2
+    assert budgets[-2:] == [(4096, "high")] * 2
+    assert budgets.count((400, "low")) <= 1
 
 
 def test_summary_that_covers_only_part_of_an_old_window_keeps_the_rest(tmp_path, monkeypatch):
@@ -3291,3 +3292,7 @@ def test_group_fallback_reply_keeps_the_group_background(tmp_path):
 
     asyncio.run(run())
     assert any(m["role"] == "system" and "идём в кино в субботу" in m["content"] for m in sent[0])
+
+
+def test_reply_keeps_operators_after_inline_code():
+    assert parse_reply("Умножь `x` * 3 - 1, а потом:\n- готово").bubbles == ("Умножь x * 3 - 1, а потом:\nготово",)
