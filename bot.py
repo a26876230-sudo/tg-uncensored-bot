@@ -1005,7 +1005,6 @@ class ChatBot:
             "mark_truncated": mark_truncated, "request_timeout": request_timeout, "skip_if_busy": skip_if_busy,
             "validate": validate, "models": (
                 (GROQ_TEXT_MODEL,) if not self.config.groq_primary
-                else (GROQ_FAST_MODEL,) if unleashed_last
                 else (GROQ_TEXT_MODEL, GROQ_FAST_MODEL) if options.get("reasoning_effort") == "high"
                 else (GROQ_FAST_MODEL, GROQ_TEXT_MODEL)
             ),

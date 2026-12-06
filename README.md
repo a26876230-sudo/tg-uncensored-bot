@@ -138,7 +138,7 @@ curl -H "X-Webhook-Secret: $GUEST_SECRET" -o task.pdf "https://$SITE/guest/$GUES
 - `CHAT_BOT_DB` — путь к SQLite-файлу с памятью (по умолчанию `.nori/chat-memory.sqlite3` в рабочем каталоге).
 - `CHAT_BOT_STICKER_SET` — короткое имя обычного Telegram-стикерпака (по умолчанию [Pusheen](https://t.me/addstickers/Pusheen)). Пустое значение отключает стикеры. Подходящие стикеры подбираются по их эмодзи.
 - `GROQ_API_KEY` — ключ Groq ([console.groq.com](https://console.groq.com/keys), бесплатно, без карты) для распознавания медиа и текстовых запросов в строгом режиме (`openai/gpt-oss-120b`).
-- `GROQ_PRIMARY=1` — делает Groq основным для всех: обычный диалог идёт в `openai/gpt-oss-20b`, затем `openai/gpt-oss-120b`; сложные задачи (математика, код, логика, длинные «почему») — в `openai/gpt-oss-120b`, затем `openai/gpt-oss-20b`; проверки и пересказ сразу в `openai/gpt-oss-20b`. По умолчанию выключен.
+- `GROQ_PRIMARY=1` — делает Groq основным для всех: обычный диалог идёт в `openai/gpt-oss-20b`, затем `openai/gpt-oss-120b`; сложные задачи (математика, код, логика, длинные «почему») — в `openai/gpt-oss-120b`, затем `openai/gpt-oss-20b`; проверки и пересказ — в `openai/gpt-oss-20b`, затем `openai/gpt-oss-120b`. По умолчанию выключен.
 - `UNCENSOREDLABS_API_KEY` — необязательный ключ [UncensoredLabs](https://uncensoredlabs.dev), основной текстовый провайдер вне строгого режима. Использует платный баланс за токены.
 - `UNCENSOREDLABS_MODEL` — отдельный идентификатор модели UncensoredLabs (по умолчанию `deepseek-v4.1-flash-abliterated-fast`).
 - `UNCENSOREDLABS_SAFE_MODEL` — стандартная, не abliterated модель UncensoredLabs (по умолчанию `deepseek-v4.1-flash-fast`).

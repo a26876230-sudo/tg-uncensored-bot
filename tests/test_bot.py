@@ -3160,6 +3160,20 @@ def test_groq_primary_checks_input_on_the_fast_model_alongside_the_reply(dispatc
     assert checks == [("api.groq.com", "openai/gpt-oss-20b")]
 
 
+def test_strict_input_check_falls_back_to_120b_when_20b_is_limited(dispatch):
+    checks = []
+
+    def boundary_api(request):
+        model = json.loads(request.content)["model"]
+        checks.append(model)
+        return httpx.Response(429) if model == "openai/gpt-oss-20b" else completion("2")
+
+    replies = dispatch(groq_primary_api([], 200), [make_message("Расскажи пошлый анекдот 18+")],
+                       boundary_api=boundary_api, groq_primary=True, privileged_user_ids=frozenset({789}))
+    assert replies == [(456, "Извини, с этим не помогу.")]
+    assert checks == ["openai/gpt-oss-20b", GROQ_TEXT_MODEL]
+
+
 @pytest.mark.parametrize("value, seconds", [
     ("7.66s", 7.66), ("1m26.4s", 86.4), ("600ms", 0.6), ("2h0m1s", 7201), ("", None), ("soon", None),
 ])
