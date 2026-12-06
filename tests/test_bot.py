@@ -112,7 +112,7 @@ def dispatch(monkeypatch, tmp_path):
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
         kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
         flm_enabled=False,
-        groq_primary=False,
+        groq_primary=False, kaminet_primary=False,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -132,7 +132,8 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
                 kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
-                flm_enabled=flm_enabled, groq_primary=groq_primary, **(kaminet_models or {}),
+                flm_enabled=flm_enabled, groq_primary=groq_primary, kaminet_primary=kaminet_primary,
+                **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -690,7 +691,7 @@ def test_apisfreellm_is_fallback_without_a_key(dispatch, base_url):
 
     def api(request):
         calls.append(str(request.url))
-        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com"}:
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"}:
             return httpx.Response(503)
         assert request.headers["Authorization"] == "Bearer free"
         body = json.loads(request.content)
@@ -706,6 +707,7 @@ def test_apisfreellm_is_fallback_without_a_key(dispatch, base_url):
     assert calls == [
         "https://uncensoredlabs.dev/v1/chat/completions",
         "https://api.unleashedapi.com/v1/chat/completions",
+        "https://ai.kaminet.xyz/v1/chat/completions",
         f"{(base_url or 'https://api.apisfreellm.com/v1').rstrip('/')}/chat/completions",
     ]
 
@@ -800,11 +802,7 @@ def test_apisfreellm_failure_or_disabled_preserves_fallback_order(dispatch, fail
     if winner == "api.unleashedapi.com":
         assert calls == ["uncensoredlabs.dev", "api.unleashedapi.com"]
     else:
-        expected = ["uncensoredlabs.dev", "api.unleashedapi.com"]
-        if failure is not None:
-            expected.append("api.apisfreellm.com")
-        expected.append("ai.kaminet.xyz")
-        assert calls == expected
+        assert calls == ["uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz"]
 
 
 def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
@@ -923,13 +921,13 @@ def test_apisfreellm_chime_in_when_other_providers_are_unavailable(dispatch, mon
 
 
 @pytest.mark.parametrize("failure", [409, 429, 503, "timeout", "empty"])
-def test_freepi_is_fallback_between_apisfreellm_and_kaminet(dispatch, failure):
+def test_kaminet_follows_unleashed_and_freepi_is_last(dispatch, failure):
     calls = []
 
     def api(request):
         host = request.url.host
         calls.append(host)
-        if host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
+        if host in {"uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz", "api.apisfreellm.com"}:
             return httpx.Response(503)
         if host == "api.freepi.ai":
             assert str(request.url) == "https://api.freepi.ai/v1/chat/completions"
@@ -943,22 +941,22 @@ def test_freepi_is_fallback_between_apisfreellm_and_kaminet(dispatch, failure):
             if failure == "empty":
                 return completion(None)
             return httpx.Response(failure)
-        return completion("Ответ Kaminet.")
+        raise AssertionError(host)
 
     assert dispatch(
         api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
         kaminet_key="ka-fake", privileged_user_ids=frozenset({456}),
-    ) == [(456, "Ответ Kaminet.")]
+    ) == [(456, "Не удалось получить ответ от модели. Попробуйте позже.")]
     assert calls == [
-        "uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com", "api.freepi.ai", "ai.kaminet.xyz",
+        "uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz", "api.apisfreellm.com", "api.freepi.ai",
     ]
 
 
-def test_freepi_answers_after_uncensored_and_apisfreellm_fail(dispatch):
+def test_freepi_answers_after_uncensored_kaminet_and_apisfreellm_fail(dispatch):
     calls = []
 
     def boundary(request):
-        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz", "api.apisfreellm.com"}:
             return httpx.Response(403)
         assert request.url.host == "api.freepi.ai"
         assert json.loads(request.content)["max_tokens"] == 8 + FREEPI_REASONING_TOKENS
@@ -966,7 +964,7 @@ def test_freepi_answers_after_uncensored_and_apisfreellm_fail(dispatch):
 
     def api(request):
         calls.append(request.url.host)
-        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com"}:
+        if request.url.host in {"uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz", "api.apisfreellm.com"}:
             return httpx.Response(403)
         return completion("Ответ freepi.")
 
@@ -974,7 +972,9 @@ def test_freepi_answers_after_uncensored_and_apisfreellm_fail(dispatch):
         api, [make_message("привет")], apisfreellm_enabled=True, freepi_token="fp-jwt", primary_key="ul-fake",
         kaminet_key="ka-fake", privileged_user_ids=frozenset({456}), boundary_api=boundary,
     ) == [(456, "Ответ freepi.")]
-    assert calls == ["uncensoredlabs.dev", "api.unleashedapi.com", "api.apisfreellm.com", "api.freepi.ai"]
+    assert calls == [
+        "uncensoredlabs.dev", "api.unleashedapi.com", "ai.kaminet.xyz", "api.apisfreellm.com", "api.freepi.ai",
+    ]
 
 
 def test_freepi_is_read_from_env(monkeypatch):
@@ -1026,6 +1026,61 @@ def test_kaminet_is_optional_and_last(dispatch, primary_key, kaminet_key, outcom
         (456, expected),
     ]
     assert calls == hosts
+
+
+def test_kaminet_answers_right_after_unleashed_on_its_own_base_url(dispatch):
+    calls = []
+
+    def api(request):
+        calls.append(str(request.url))
+        if request.url.host == "ai.kaminet.xyz":
+            assert json.loads(request.content)["model"] == "(R) deepseek-chat"
+            return completion("Ответ Kaminet.")
+        return httpx.Response(503)
+
+    assert dispatch(
+        api, [make_message("привет")], freepi_token="fp-jwt", kaminet_key="ka-fake",
+        kaminet_models={
+            "kaminet_chat_model": "(R) deepseek-chat",
+            "kaminet_base_url": "https://ai.kaminet.xyz/kaminet/v1/",
+        },
+    ) == [(456, "Ответ Kaminet.")]
+    assert calls == [
+        "https://api.unleashedapi.com/v1/chat/completions", "https://ai.kaminet.xyz/kaminet/v1/chat/completions",
+    ]
+
+
+@pytest.mark.parametrize(("winner", "hosts"), [
+    ("ai.kaminet.xyz", ["ai.kaminet.xyz"]),
+    ("api.unleashedapi.com", ["ai.kaminet.xyz", "uncensoredlabs.dev", "api.unleashedapi.com"]),
+    (None, ["ai.kaminet.xyz", "uncensoredlabs.dev", "api.unleashedapi.com", "api.freepi.ai"]),
+])
+def test_kaminet_primary_goes_first_and_is_tried_once(dispatch, winner, hosts):
+    calls = []
+
+    def api(request):
+        calls.append(request.url.host)
+        return completion("Проверочный ответ.") if request.url.host == winner else httpx.Response(503)
+
+    expected = "Проверочный ответ." if winner else "Не удалось получить ответ от модели. Попробуйте позже."
+    assert dispatch(
+        api, [make_message("привет")], primary_key="ul-fake", freepi_token="fp-jwt", kaminet_key="ka-fake",
+        kaminet_primary=True,
+    ) == [(456, expected)]
+    assert calls == hosts
+
+
+def test_kaminet_base_url_and_primary_come_from_env(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:chat")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("KAMINET_BASE_URL", raising=False)
+    monkeypatch.delenv("KAMINET_PRIMARY", raising=False)
+    assert Config.from_env().kaminet_base_url == "https://ai.kaminet.xyz/v1/"
+    assert not Config.from_env().kaminet_primary
+    monkeypatch.setenv("KAMINET_BASE_URL", "https://ai.kaminet.xyz/kaminet/v1")
+    monkeypatch.setenv("KAMINET_PRIMARY", "1")
+    assert Config.from_env().kaminet_base_url == "https://ai.kaminet.xyz/kaminet/v1/"
+    assert Config.from_env().kaminet_primary
 
 
 @pytest.mark.parametrize("use_model_overrides", [False, True], ids=["defaults", "overrides"])
