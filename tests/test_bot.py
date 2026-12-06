@@ -492,6 +492,14 @@ def test_both_mode_prompts_share_sections_and_hard_rules(prompt):
     assert re.findall(r"^\d+\. .*", prompt, re.MULTILINE)[:8] == re.findall(r"^\d+\. .*", SYSTEM_PROMPT, re.MULTILINE)
 
 
+@pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
+def test_every_prompt_answers_short_greetings_in_kind(name):
+    import bot
+
+    prompt = getattr(bot, name)
+    assert "«ку», «чо», «ау»" in prompt and "Значения слов не объясняй" in prompt
+
+
 def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
     assert "по своей инициативе" in CHIME_PROMPT and "«ой, слушайте»" in CHIME_PROMPT and "чужой спор" in CHIME_PROMPT
 
