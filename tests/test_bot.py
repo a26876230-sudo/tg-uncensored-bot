@@ -493,11 +493,12 @@ def test_both_mode_prompts_share_sections_and_hard_rules(prompt):
 
 
 @pytest.mark.parametrize("name", ["SYSTEM_PROMPT", "SAFE_SYSTEM_PROMPT", "FALLBACK_SYSTEM_PROMPT", "SAFE_FALLBACK_SYSTEM_PROMPT"])
-def test_every_prompt_answers_short_greetings_in_kind(name):
+def test_every_prompt_keeps_small_talk_lively(name):
     import bot
 
     prompt = getattr(bot, name)
     assert "«ку», «чо», «ау»" in prompt and "Значения слов не объясняй" in prompt
+    assert "«чем могу помочь?»" in prompt and "сразу советуй конкретное" in prompt and "«Нори:»" in prompt
 
 
 def test_chime_prompt_keeps_spontaneous_replies_short_and_out_of_arguments():
