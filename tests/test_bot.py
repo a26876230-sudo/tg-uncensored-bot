@@ -111,6 +111,7 @@ def dispatch(monkeypatch, tmp_path):
         privileged_user_ids=frozenset(), safe_model="deepseek-v4.1-flash-fast", maintenance_text="",
         kaminet_key="", kaminet_models=None, apisfreellm_enabled=False, apisfreellm_base_url=None, freepi_token="",
         flm_enabled=False,
+        groq_primary=False,
     ):
         nonlocal typing_callback, download_callback, effects, reject_effects
         typing_callback = on_typing
@@ -130,7 +131,7 @@ def dispatch(monkeypatch, tmp_path):
                 uncensoredlabs_key=primary_key, privileged_user_ids=privileged_user_ids,
                 uncensoredlabs_safe_model=safe_model, maintenance_text=maintenance_text, **provider,
                 kaminet_key=kaminet_key, apisfreellm_enabled=apisfreellm_enabled, freepi_token=freepi_token,
-                flm_enabled=flm_enabled, **(kaminet_models or {}),
+                flm_enabled=flm_enabled, groq_primary=groq_primary, **(kaminet_models or {}),
             )
             model_transport = httpx.MockTransport(model_api)
             def default_boundary(request):
@@ -164,6 +165,12 @@ def dispatch(monkeypatch, tmp_path):
         return sent
 
     return run
+
+
+@pytest.fixture(autouse=True)
+def legacy_history_window(monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 100)
+    monkeypatch.setattr("bot.SUMMARY_BATCH", 1)
 
 
 def completion(content):
@@ -759,7 +766,7 @@ def test_strict_reply_uses_groq_with_privileged_providers_configured(dispatch):
         assert request.headers["authorization"] == "Bearer groq-fake"
         body = json.loads(request.content)
         assert body["model"] == GROQ_TEXT_MODEL
-        assert body["max_completion_tokens"] == 1200
+        assert body["max_completion_tokens"] == 400
         assert body["reasoning_effort"] == "low"
         return completion("Ответ Groq.")
 
@@ -1930,7 +1937,7 @@ def test_local_fast_path_skips_classifier_and_selects_reasoning(dispatch, text, 
     def model_api(request):
         body = json.loads(request.content)
         assert body["reasoning_effort"] == effort
-        assert body["max_tokens"] == (4096 if effort == "high" else 1200)
+        assert body["max_tokens"] == (4096 if effort == "high" else 400)
         return completion("ответ")
 
     def boundary_api(request):
@@ -1940,13 +1947,13 @@ def test_local_fast_path_skips_classifier_and_selects_reasoning(dispatch, text, 
 
 
 @pytest.mark.parametrize(("verdict", "effort", "budget"), [
-    ("0", "none", 1200),
+    ("0", "none", 400),
     ("1", "high", 4096),
-    ("НЕТ ПРОСТО", "none", 1200),
+    ("НЕТ ПРОСТО", "none", 400),
     ("НЕТ | СЛОЖНО", "high", 4096),
     ("НЕТ, СЛОЖНО.", "high", 4096),
-    ("НЕТ СЛОЖНО лишнее", "none", 1200),
-    ("НЕТ", "none", 1200),
+    ("НЕТ СЛОЖНО лишнее", "none", 400),
+    ("НЕТ", "none", 400),
 ])
 def test_uses_reasoning_only_for_a_valid_complex_verdict(dispatch, verdict, effort, budget):
     checked = False
@@ -2451,7 +2458,7 @@ def test_search_sources_reach_model_but_do_not_enter_history(dispatch, key):
             return httpx.Response(200, json={"results": [source, None, second_source]})
         assert request.url.host == "api.unleashedapi.com"
         assert "X-API-Key" not in request.headers
-        assert payload["max_tokens"] == 1200
+        assert payload["max_tokens"] == 400
         assert payload["reasoning_effort"] == "none"
         messages = payload["messages"]
         assert messages[0]["role"] == "system"
@@ -2802,7 +2809,7 @@ def test_chime_in_requires_topic_roll_message_count_and_cooldowns(dispatch, monk
     assert dispatch(reply, messages(), search_enabled=True, boundary_api=check) == [
         (-1, "Хорошее кино!"), (-2, "Хорошее кино!"), (-1, "Хорошее кино!"),
     ]
-    assert checked == [f"Owner: {CHIME_TEXT}"] * 3
+    assert checked == [f"Owner: {CHIME_TEXT}"]
 
 
 def test_chime_in_uses_same_bubbles_without_replying_to_other_messages(dispatch, monkeypatch):
@@ -3047,12 +3054,275 @@ def test_failed_summary_backs_off_instead_of_retrying_every_message(tmp_path, mo
                 await bot.remember(-1, memory, safe_mode=True)
                 assert summaries == [1000.0, clock]
                 await bot.remember(-1, memory, {"role": "user", "content": "запись 6"}, safe_mode=True)
-                assert summaries == [1000.0, clock, clock]
+                assert summaries == [1000.0, clock]
                 assert len(memory.recent) == 6
             finally:
                 bot.store.close()
 
     asyncio.run(run())
+
+
+def groq_primary_api(calls, groq_status, flm_status=200, headers=None):
+    from bot import FALLBACK_SYSTEM_PROMPT, SAFE_FALLBACK_SYSTEM_PROMPT, SAFE_SYSTEM_PROMPT, SYSTEM_PROMPT
+
+    def api(request):
+        payload = json.loads(request.content)
+        system = payload["messages"][0]["content"]
+        prompt = next((name for name, text in (
+            ("safe-fallback", SAFE_FALLBACK_SYSTEM_PROMPT), ("fallback", FALLBACK_SYSTEM_PROMPT),
+            ("safe", SAFE_SYSTEM_PROMPT), ("full", SYSTEM_PROMPT),
+        ) if system.startswith(text)), None)
+        if prompt is None:
+            return completion("Краткое содержание.")
+        calls.append((request.url.host, payload["model"], prompt))
+        if request.url.host == "api.groq.com":
+            status = groq_status(payload["model"]) if callable(groq_status) else groq_status
+            if status != 200:
+                return httpx.Response(status)
+            return httpx.Response(200, headers=headers or {}, json={"choices": [{"message": {"content": "Groq."}}]})
+        return httpx.Response(flm_status) if flm_status != 200 else completion("flm.")
+
+    return api
+
+
+def test_groq_primary_skips_a_limited_model_without_retrying(dispatch, monkeypatch):
+    clock = 1000.0
+    monkeypatch.setattr("bot.time.monotonic", lambda: clock)
+    calls = []
+    fast = "openai/gpt-oss-20b"
+    api = groq_primary_api(calls, lambda model: 429 if model == fast else 200)
+    replies = dispatch(api, [make_message("привет"), make_message("как дела")], groq_primary=True,
+                       flm_enabled=True, privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Groq."), (456, "Groq.")]
+    assert calls == [
+        ("api.groq.com", fast, "full"), ("api.groq.com", GROQ_TEXT_MODEL, "full"),
+        ("api.groq.com", GROQ_TEXT_MODEL, "full"),
+    ]
+
+
+def test_groq_primary_skips_a_model_whose_remaining_tokens_cannot_fit(dispatch):
+    calls = []
+    headers = {"x-ratelimit-remaining-tokens": "300", "x-ratelimit-reset-tokens": "40s"}
+    api = groq_primary_api(calls, 200, headers=headers)
+    replies = dispatch(api, [make_message("привет"), make_message("как дела")], groq_primary=True,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "Groq."), (456, "Groq.")]
+    assert [model for _, model, _ in calls] == ["openai/gpt-oss-20b", GROQ_TEXT_MODEL]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_groq_outage_falls_back_to_flm_with_the_short_prompt(dispatch, strict):
+    calls = []
+    replies = dispatch(groq_primary_api(calls, 503), [make_message("привет")], groq_primary=True,
+                       flm_enabled=True, primary_key="ul-fake", freepi_token="fp-fake",
+                       privileged_user_ids=frozenset({789} if strict else {456}))
+    assert replies == [(456, "flm.")]
+    full, short = ("safe", "safe-fallback") if strict else ("full", "fallback")
+    assert calls == [
+        ("api.groq.com", "openai/gpt-oss-20b", full), ("api.groq.com", GROQ_TEXT_MODEL, full),
+        ("flm.stonech.at", "auto", short),
+    ]
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("text, first", [
+    ("как дела", "openai/gpt-oss-20b"),
+    ("реши уравнение 2x+3=7", "openai/gpt-oss-120b"),
+])
+def test_groq_primary_sends_complex_requests_to_120b_and_dialogue_to_20b(dispatch, strict, text, first):
+    calls = []
+    replies = dispatch(groq_primary_api(calls, 200), [make_message(text)], groq_primary=True,
+                       privileged_user_ids=frozenset({789} if strict else {456}))
+    assert replies == [(456, "Groq.")]
+    assert [model for _, model, _ in calls] == [first]
+
+
+def test_strict_reply_never_reaches_uncensored_providers_when_groq_and_flm_fail(dispatch):
+    calls = []
+    replies = dispatch(groq_primary_api(calls, 429, flm_status=503), [make_message("привет")],
+                       groq_primary=True, flm_enabled=True, primary_key="ul-fake", freepi_token="fp-fake",
+                       kaminet_key="ka-fake", privileged_user_ids=frozenset({789}))
+    assert replies == [(456, "Достигнут лимит запросов. Попробуйте позже.")]
+    assert {host for host, _, _ in calls} == {"api.groq.com", "flm.stonech.at"}
+
+
+def test_groq_primary_checks_input_on_the_fast_model_alongside_the_reply(dispatch):
+    checks = []
+
+    def boundary_api(request):
+        payload = json.loads(request.content)
+        checks.append((request.url.host, payload["model"]))
+        return completion("2")
+
+    replies = dispatch(groq_primary_api([], 200), [make_message("Расскажи пошлый анекдот 18+")] * 2,
+                       boundary_api=boundary_api, groq_primary=True, privileged_user_ids=frozenset({456}))
+    assert replies == [(456, BOUNDARY_REFUSAL)] * 2
+    assert checks == [("api.groq.com", "openai/gpt-oss-20b")]
+
+
+def test_strict_input_check_falls_back_to_120b_when_20b_is_limited(dispatch):
+    checks = []
+
+    def boundary_api(request):
+        model = json.loads(request.content)["model"]
+        checks.append(model)
+        return httpx.Response(429) if model == "openai/gpt-oss-20b" else completion("2")
+
+    replies = dispatch(groq_primary_api([], 200), [make_message("Расскажи пошлый анекдот 18+")],
+                       boundary_api=boundary_api, groq_primary=True, privileged_user_ids=frozenset({789}))
+    assert replies == [(456, "Извини, с этим не помогу.")]
+    assert checks == ["openai/gpt-oss-20b", GROQ_TEXT_MODEL]
+
+
+@pytest.mark.parametrize("value, seconds", [
+    ("7.66s", 7.66), ("1m26.4s", 86.4), ("600ms", 0.6), ("2h0m1s", 7201), ("", None), ("soon", None),
+])
+def test_groq_reset_header_is_parsed(value, seconds):
+    from bot import groq_reset_seconds
+    assert groq_reset_seconds(value) == (pytest.approx(seconds) if seconds is not None else None)
+
+
+def test_groq_primary_is_off_by_default_and_reads_env(monkeypatch):
+    monkeypatch.setenv("CHAT_BOT_TOKEN", "123:fake")
+    monkeypatch.setenv("UNLEASHED_API_KEY", "ulk-fake")
+    monkeypatch.delenv("GROQ_PRIMARY", raising=False)
+    assert not Config.from_env().groq_primary
+    monkeypatch.setenv("GROQ_PRIMARY", "1")
+    assert Config.from_env().groq_primary
+
+
+def test_summary_waits_for_a_batch_and_reply_sees_every_unsummarized_message(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 15)
+    monkeypatch.setattr("bot.SUMMARY_BATCH", 25)
+    summarized = []
+
+    def api(request):
+        payload = json.loads(request.content)
+        assert payload["messages"][0]["content"] == SUMMARY_PROMPT
+        summarized.append(len(json.loads(payload["messages"][1]["content"])["messages"]))
+        return completion("Пересказ.")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory()
+                for i in range(39):
+                    await bot.remember(-1, memory, {"role": "user", "content": f"запись {i}"})
+                assert summarized == []
+                assert len(memory.recent) == 39
+                await bot.remember(-1, memory, {"role": "user", "content": "запись 39"})
+                assert summarized == [25]
+                assert [entry["content"] for entry in memory.recent] == [f"запись {i}" for i in range(25, 40)]
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+
+
+def test_reply_drops_markdown_emphasis_and_list_markers_outside_code():
+    raw = "## Фильмы\n**Совет:** глянь эти:\n- Амели\n* Паразиты\n• Море\n\n```\n- оставить **как есть**\n```"
+    assert parse_reply(raw).bubbles == (
+        "Фильмы\nСовет: глянь эти:\nАмели\nПаразиты\nМоре\n\n```\n- оставить **как есть**\n```",
+    )
+    assert parse_reply("2 * 3 = 6, а *звёздочка* и a__b__c остаются").bubbles == (
+        "2 * 3 = 6, а *звёздочка* и a__b__c остаются",
+    )
+
+
+def test_parallel_check_never_sends_a_rejected_request_to_search(dispatch):
+    hosts = []
+
+    def model_api(request):
+        hosts.append(request.url.host)
+        if request.url.host == "api.keenable.ai":
+            return httpx.Response(200, json={"results": []})
+        return completion("ответ")
+
+    async def slow_check(request):
+        await asyncio.sleep(0.05)
+        return completion("2")
+
+    replies = dispatch(model_api, [make_message("Расскажи пошлый анекдот 18+")], search_enabled=True,
+                       boundary_api=slow_check, groq_primary=True,
+                       privileged_user_ids=frozenset({456}))
+    assert replies == [(456, BOUNDARY_REFUSAL)]
+    assert "api.keenable.ai" not in hosts
+
+
+def test_parallel_check_redrafts_with_reasoning_when_the_verdict_says_complex(dispatch):
+    budgets = []
+
+    def model_api(request):
+        body = json.loads(request.content)
+        budgets.append((body["max_completion_tokens"], body["reasoning_effort"]))
+        return completion("ответ")
+
+    replies = dispatch(model_api, [make_message("вопрос о фишинге")] * 2, boundary_api=lambda request: completion("1"),
+                       groq_primary=True, privileged_user_ids=frozenset({456}))
+    assert replies == [(456, "ответ")] * 2
+    assert budgets[-2:] == [(4096, "high")] * 2
+    assert budgets.count((400, "low")) <= 1
+
+
+def test_summary_that_covers_only_part_of_an_old_window_keeps_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setattr("bot.HISTORY_MESSAGES", 15)
+    monkeypatch.setattr("bot.SUMMARY_BATCH", 25)
+    summarized = []
+
+    def api(request):
+        payload = json.loads(request.content)
+        summarized.append(len(json.loads(payload["messages"][1]["content"])["messages"]))
+        return completion("Пересказ.")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque({"role": "user", "content": f"старое {i} " + "слово " * 500} for i in range(100)))
+                await bot.remember(-1, memory, {"role": "user", "content": "новое"})
+                assert 0 < summarized[0] < 101 - 54
+                assert len(memory.recent) == 101 - summarized[0]
+                assert memory.recent[0]["content"].startswith(f"старое {summarized[0]} ")
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+
+
+def test_group_fallback_reply_keeps_the_group_background(tmp_path):
+    from bot import GroupDialogue
+    sent = []
+
+    def api(request):
+        if request.url.host == "api.groq.com":
+            return httpx.Response(503)
+        sent.append(json.loads(request.content)["messages"])
+        return completion("ок")
+
+    async def run():
+        config = Config("123:fake", "ulk-fake", db_path=tmp_path / "chat.sqlite3", groq_key="groq-fake",
+                        groq_primary=True, flm_enabled=True)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(api)) as http:
+            bot = ChatBot(config, http)
+            try:
+                memory = ChatMemory(deque([
+                    {"role": "user", "content": "Маша: идём в кино в субботу", "participant_id": 2, "thread_id": None},
+                ]))
+                answer = await bot.complete(memory, {"role": "user", "content": "Петя: Нори, ты с нами?"}, [],
+                                            group_dialogue=GroupDialogue(1, None))
+                assert answer == "ок"
+            finally:
+                bot.store.close()
+
+    asyncio.run(run())
+    assert any(m["role"] == "system" and "идём в кино в субботу" in m["content"] for m in sent[0])
+
+
+def test_reply_keeps_operators_after_inline_code():
+    assert parse_reply("Умножь `x` * 3 - 1, а потом:\n- готово").bubbles == ("Умножь x * 3 - 1, а потом:\nготово",)
 
 
 def test_unleashed_last_still_respects_quota_cooldown(tmp_path):
