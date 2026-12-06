@@ -1308,7 +1308,7 @@ def test_strict_skill_reviews_a_text_followup_with_retained_media(dispatch):
     ], boundary_api=boundary_api, primary_key="ul-fake", kaminet_key="ka-fake", groq_key="groq-fake",
         privileged_user_ids=frozenset({789}), search_enabled=True)
 
-    assert searches == [followup]
+    assert searches == []
     assert [stage for stage, _, _ in checks] == ["input", "output", "input", "output"]
     assert all(ingredients in request and "Описание фото" in request for _, request, _ in checks)
     assert all(followup in request for _, request, _ in checks[2:])
@@ -1355,13 +1355,13 @@ def test_reply_to_noris_voice_follows_the_normal_text_search_path(dispatch):
 
     assert dispatch(api, [
         make_message(
-            "Какая погода сейчас?", -1, "group",
+            "Загугли, какая погода сейчас?", -1, "group",
             reply_to_message=make_message(None, -1, "group", voice=telegram_voice(), **{"from": BOT}),
         ),
     ], search_enabled=True, on_download=lambda _: pytest.fail("не скачивай голосовое Нори")) == [
         (-1, "Ответ с поиском."),
     ]
-    assert searches == ["Какая погода сейчас?"]
+    assert searches == ["Загугли, какая погода сейчас?"]
 
 
 def test_group_photo_is_understood_only_when_addressed_or_quoted(dispatch):
@@ -1842,16 +1842,16 @@ def test_name_and_command_trigger_search_only_when_addressed(dispatch):
 
     messages = [make_message(text, -1, "group") for text in [
         "Нори, привет", "лунатики и полуна", "Это _луна_ и Луна2", "/nori@other_bot не нам",
-        "Ты согласна, ЛУНА?", "луна", "/nori первый вопрос", "/nori@CHAT_BOT второй вопрос",
+        "Загугли, ты согласна, ЛУНА?", "луна", "/nori загугли первый вопрос", "/nori@CHAT_BOT загугли второй вопрос",
         "/nori",
     ]]
     assert dispatch(api, messages, search_enabled=True, name="Луна") == [
         (-1, "ответ"), (-1, "ответ"), (-1, "ответ"), (-1, "ответ"), (-1, "Напишите сообщение текстом."),
     ]
-    assert searches == ["Ты согласна, ЛУНА?", "первый вопрос", "второй вопрос"]
+    assert searches == ["Загугли, ты согласна, ЛУНА?", "загугли первый вопрос", "загугли второй вопрос"]
 
 
-def test_search_skips_simple_greetings_but_not_a_question_with_a_greeting(dispatch):
+def test_search_runs_only_when_asked(dispatch):
     searches = []
 
     def api(request):
@@ -1861,10 +1861,11 @@ def test_search_skips_simple_greetings_but_not_a_question_with_a_greeting(dispat
         return completion("ответ")
 
     messages = [make_message(text) for text in [
-        "Привет, Нори!", "СПАСИБО, @chat_bot!", "Привет, как дела?", "Привет, какой курс биткоина сегодня?",
+        "Привет, Нори!", "ку", "Привет, какой курс биткоина сегодня?", "Загугли курс биткоина",
+        "найди в интернете отзывы", "Поищи, @chat_bot, новости",
     ]]
-    assert dispatch(api, messages, search_enabled=True) == [(456, "ответ")] * 4
-    assert searches == ["Привет, какой курс биткоина сегодня?"]
+    assert dispatch(api, messages, search_enabled=True) == [(456, "ответ")] * 6
+    assert searches == ["Загугли курс биткоина", "найди в интернете отзывы", "Поищи, @chat_bot, новости"]
 
 
 def test_refreshes_typing_while_waiting_for_completion(dispatch, monkeypatch):
@@ -2518,18 +2519,18 @@ def test_search_sources_reach_model_but_do_not_enter_history(dispatch, key):
         query, sources = messages[-1]["content"].split("\n\nРезультаты веб-поиска (JSON):\n")
         calls.append(("complete", query))
         assert json.loads(sources) == [source, {**second_source, "snippet": ""}]
-        if query == "ещё вопрос":
+        if query == "поищи ещё вопрос":
             assert messages[1:-1] == [
-                {"role": "user", "content": "курс биткоина"},
+                {"role": "user", "content": "загугли курс биткоина"},
                 {"role": "assistant", "content": "ответ"},
             ]
         return completion("ответ")
 
-    messages = [make_message("чат", -1, "group"), make_message("курс биткоина"), make_message("ещё вопрос")]
+    messages = [make_message("чат", -1, "group"), make_message("загугли курс биткоина"), make_message("поищи ещё вопрос")]
     assert dispatch(api, messages, search_enabled=True, keenable_key=key) == [(456, "ответ")] * 2
     assert calls == [
-        ("search", "курс биткоина"), ("complete", "курс биткоина"),
-        ("search", "ещё вопрос"), ("complete", "ещё вопрос"),
+        ("search", "загугли курс биткоина"), ("complete", "загугли курс биткоина"),
+        ("search", "поищи ещё вопрос"), ("complete", "поищи ещё вопрос"),
     ]
 
 
@@ -2555,7 +2556,7 @@ def test_model_reply_does_not_get_a_sources_block_or_link_preview(dispatch):
         assert source["url"] in messages[-1]["content"]
         return completion(text)
 
-    assert dispatch(api, [make_message("вопрос")], search_enabled=True) == [(456, text)]
+    assert dispatch(api, [make_message("загугли вопрос")], search_enabled=True) == [(456, text)]
 
 
 @pytest.mark.parametrize(("answer", "sent"), [
