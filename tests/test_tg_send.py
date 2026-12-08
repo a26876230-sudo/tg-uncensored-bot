@@ -181,7 +181,7 @@ def test_edit_handles_429_rate_limit_by_waiting_and_finishing_with_full_text(mon
     monkeypatch.setattr(tg_send, "STREAM_EDIT_INTERVAL", 0)
     responses = iter([
         Mock(ok=True, status_code=200, **{"json.return_value": {"ok": True, "result": {"message_id": 500}}}),
-        Mock(ok=False, status_code=429, **{"json.return_value": {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 1}}}),
+        Mock(ok=False, status_code=429, **{"json.return_value": {"ok": False, "description": "Too Many Requests", "parameters": {"retry_after": 12}}}),
         Mock(ok=True, status_code=200, **{"json.return_value": {"ok": True, "result": {"message_id": 500}}}),
     ])
     post = Mock(side_effect=lambda *args, **kwargs: next(responses))
@@ -191,7 +191,7 @@ def test_edit_handles_429_rate_limit_by_waiting_and_finishing_with_full_text(mon
     monkeypatch.setattr(sys, "argv", ["tg_send.py", "--chat", "111", "--edit", "500", "--text", text])
 
     assert tg_send.main() == 0
-    assert sleeps == [1.0]
+    assert sleeps == [12.0]
     assert [call.args[0].rsplit("/", 1)[-1] for call in post.call_args_list] == [
         "editMessageText", "editMessageText", "editMessageText",
     ]
