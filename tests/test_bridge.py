@@ -15,7 +15,8 @@ from telegram.request import HTTPXRequest
 from site_files import SiteFiles
 from bridge import (
     GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, OWNER_BATCH_DELAY,
-    OWNER_REACTION, STATUS_REQUEST, THINKING_TEXT, Bridge, Config, Modes, Webhook, build_application,
+    NO_ACCESS, NO_ACCESS_COOLDOWN, OWNER_REACTION, STATUS_REQUEST, THINKING_TEXT, Bridge, Config, Denials, Modes,
+    Webhook, build_application,
     parse_batch_delay,
 )
 from telegram_common import merge_callback
@@ -38,9 +39,12 @@ def make_message(user_id=111, **fields):
 GUESTS = {444: Webhook("https://guest.example/hook", "guest-secret"), 555: None}
 
 
-def make_bridge(transport, groq=None, files=None, modes=None, batch_delay=0):
+def make_bridge(transport, groq=None, files=None, modes=None, batch_delay=0, denials=None):
     config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret", GUESTS)
-    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files, modes, batch_delay=batch_delay)
+    return Bridge(
+        config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files, modes,
+        batch_delay=batch_delay, denials=denials,
+    )
 
 
 def route(bridge, message):
@@ -55,7 +59,57 @@ def test_unauthorized_never_forwards_or_downloads():
     message = make_message(333, voice=media)
     route(make_bridge(lambda request: pytest.fail("unexpected webhook")), message)
     media.get_file.assert_not_awaited()
-    message.reply_text.assert_awaited_once_with("Нет доступа. Ваш Telegram ID: 333")
+    message.reply_text.assert_awaited_once_with(NO_ACCESS.format(user_id=333))
+    assert "@zgrttg" in NO_ACCESS and "Ваш Telegram ID: 333" in NO_ACCESS.format(user_id=333)
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_stranger_is_answered_once_per_cooldown_and_never_forwarded(tmp_path):
+    clock = Clock()
+    path = tmp_path / "state" / "denials.json"
+    bridge_denials = Denials(path, clock=clock)
+
+    def replies(user_id, denials):
+        message = make_message(user_id, text="Привет")
+        route(make_bridge(lambda request: pytest.fail("unexpected webhook"), denials=denials), message)
+        return [call.args for call in message.reply_text.await_args_list]
+
+    assert replies(333, bridge_denials) == [(NO_ACCESS.format(user_id=333),)]
+    clock.now += 60
+    assert replies(333, bridge_denials) == []
+    assert replies(334, bridge_denials) == [(NO_ACCESS.format(user_id=334),)]
+    # Перезапуск сайта не сбрасывает отметку.
+    assert replies(333, Denials(path, clock=clock)) == []
+    clock.now += NO_ACCESS_COOLDOWN
+    assert replies(333, Denials(path, clock=clock)) == [(NO_ACCESS.format(user_id=333),)]
+    assert set(json.loads(path.read_text())) == {"333"}
+
+
+@pytest.mark.parametrize("content", ["not json", "[1, 2]", '{"333": "soon", "444": true}'])
+def test_unreadable_denials_file_answers_again(tmp_path, content):
+    path = tmp_path / "denials.json"
+    path.write_text(content)
+    assert Denials(path).due(333)
+
+
+def test_failed_refusal_is_retried_on_next_message(tmp_path):
+    path = tmp_path / "denials.json"
+    bridge = make_bridge(lambda request: pytest.fail("unexpected webhook"), denials=Denials(path))
+    failed = make_message(333, text="Привет")
+    failed.reply_text.side_effect = TelegramError("Timed out")
+    with pytest.raises(TelegramError):
+        route(bridge, failed)
+    assert not path.exists()
+    retry = make_message(333, text="Привет")
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook"), denials=Denials(path)), retry)
+    retry.reply_text.assert_awaited_once_with(NO_ACCESS.format(user_id=333))
 
 
 def make_voice(transcript):
@@ -181,7 +235,7 @@ def test_mode_that_could_not_be_saved_is_used_but_the_chat_is_warned(tmp_path):
 def test_strangers_cannot_open_the_mode_menu_or_choose(tmp_path):
     path = tmp_path / "modes.json"
     replies = press(make_bridge(lambda request: pytest.fail("unexpected webhook"), modes=Modes(path)), 333, "⚡ Ультра")
-    assert {call.args for call in replies} == {("Нет доступа. Ваш Telegram ID: 333",)}
+    assert [call.args for call in replies] == [(NO_ACCESS.format(user_id=333),)]
     assert not path.exists()
 
 
@@ -228,7 +282,7 @@ def test_failed_status_request_is_reported(user_id, reply):
     assert call.args == (reply,)
 
 
-@pytest.mark.parametrize(("user_id", "reply"), [(333, "Нет доступа. Ваш Telegram ID: 333"), (555, GUEST_PENDING)])
+@pytest.mark.parametrize(("user_id", "reply"), [(333, NO_ACCESS.format(user_id=333)), (555, GUEST_PENDING)])
 def test_status_is_not_asked_for_strangers_or_unconfigured_guests(user_id, reply):
     [call] = ask_status(make_bridge(lambda request: pytest.fail("unexpected webhook")), user_id)
     assert call.args == (reply,)
