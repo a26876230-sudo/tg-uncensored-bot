@@ -4,6 +4,7 @@ import json
 import logging
 import math
 import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -21,6 +22,9 @@ from telegram_common import MERGE_BUTTON, MERGE_PREFIX, merge_callback, merge_ta
 
 LOG = logging.getLogger(__name__)
 GUEST_PENDING = "⏳ Доступ ещё настраивается. Попробуйте позже."
+NO_ACCESS = "🔒 У вас нет доступа к этому боту.\nДля покупки пишите @zgrttg\nВаш Telegram ID: {user_id}"
+# Постороннему отказ приходит не чаще раза за это время, остальные сообщения бот молча игнорирует.
+NO_ACCESS_COOLDOWN = 24 * 60 * 60
 GUEST_NO_FILES = "📎 Файлы и фото пока не принимаются. Отправьте текст или голосовое сообщение."
 GUEST_FILE_TOO_BIG = "📎 Файл слишком большой: принимаются файлы до 20 МБ."
 GUEST_FILE_FAILED = "❌ Не удалось получить файл. Попробуйте отправить его ещё раз."
@@ -174,6 +178,53 @@ class Modes:
         return True
 
 
+class Denials:
+    """Когда каждому постороннему последний раз ответили отказом. Хранится в
+    файле, чтобы перезапуск сайта с вебхуками не возобновлял ответы."""
+
+    def __init__(self, path: Path | None = None, cooldown: float = NO_ACCESS_COOLDOWN, clock=time.time):
+        self.path = path
+        self.cooldown = cooldown
+        self.clock = clock
+        self.notified: dict[str, float] = {}
+        if path is None:
+            return
+        try:
+            stored = json.loads(path.read_text())
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as exc:
+            LOG.warning("Не удалось прочитать отказы: %s", type(exc).__name__)
+            return
+        if isinstance(stored, dict):
+            self.notified = {
+                user: float(at) for user, at in stored.items()
+                if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at)
+            }
+
+    @classmethod
+    def from_env(cls):
+        return cls(Path(os.environ.get("BRIDGE_DENIALS_FILE", "").strip() or ".bridge-denials.json"))
+
+    def should_notify(self, user_id: int) -> bool:
+        """Отмечает ответ и сообщает, пора ли снова написать этому человеку."""
+        now = self.clock()
+        last = self.notified.get(str(user_id))
+        if last is not None and 0 <= now - last < self.cooldown:
+            return False
+        self.notified = {user: at for user, at in self.notified.items() if 0 <= now - at < self.cooldown}
+        self.notified[str(user_id)] = now
+        if self.path is not None:
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                draft = self.path.with_name(self.path.name + ".tmp")
+                draft.write_text(json.dumps(self.notified))
+                draft.replace(self.path)
+            except OSError as exc:
+                LOG.warning("Не удалось сохранить отказы: %s", type(exc).__name__)
+        return True
+
+
 def merge_keyboard(pr_url: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(MERGE_BUTTON, callback_data=merge_callback(pr_url))]])
 
@@ -182,7 +233,7 @@ class Bridge:
     def __init__(
         self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient,
         files: SiteFiles | None = None, modes: Modes | None = None,
-        batch_delay: float = OWNER_BATCH_DELAY,
+        batch_delay: float = OWNER_BATCH_DELAY, denials: Denials | None = None,
     ):
         self.config = config
         self.groq = groq
@@ -190,6 +241,7 @@ class Bridge:
         # Без сайта с вебхуками гостю неоткуда скачать файл, и вложения не принимаются.
         self.files = files
         self.modes = modes or Modes()
+        self.denials = denials or Denials()
         self.batch_delay = batch_delay
         self._batches: dict[int, _PendingBatch] = {}
         self._preparing: dict[int, int] = {}
@@ -202,7 +254,10 @@ class Bridge:
         if user.id in self.config.owner_ids:
             return True
         if user.id not in self.config.guests:
-            await message.reply_text(f"Нет доступа. Ваш Telegram ID: {user.id}")
+            if self.denials.should_notify(user.id):
+                await message.reply_text(NO_ACCESS.format(user_id=user.id))
+            else:
+                LOG.info("Посторонний %s снова написал: отказ уже отправлен", user.id)
             return False
         if self.config.guests[user.id] is None:
             await message.reply_text(GUEST_PENDING)
@@ -558,7 +613,10 @@ class Bridge:
 def build_application(config: Config) -> Application:
     groq = AsyncGroq(api_key=config.groq_key, timeout=60)
     http = httpx.AsyncClient(timeout=15)
-    bridge = Bridge(config, groq, http, SiteFiles.from_env(), Modes.from_env(), batch_delay=parse_batch_delay())
+    bridge = Bridge(
+        config, groq, http, SiteFiles.from_env(), Modes.from_env(),
+        batch_delay=parse_batch_delay(), denials=Denials.from_env(),
+    )
 
     async def shutdown(application: Application):
         await bridge.flush_all()
