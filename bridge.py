@@ -1,6 +1,8 @@
+import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -37,6 +39,39 @@ STATUS_BUTTON = "📊 Статус"
 # Получатель вебхука видит только текст, поэтому вопрос сформулирован целиком.
 STATUS_REQUEST = "📊 Статус: что ты делаешь сейчас и что ждёт меня?"
 STATUS_KEYBOARD = ReplyKeyboardMarkup([[STATUS_BUTTON]], resize_keyboard=True, is_persistent=True)
+OWNER_REACTION = "👀"
+THINKING_TEXT = "💭 Думаю..."
+OWNER_BATCH_DELAY = 3.0
+
+
+def parse_batch_delay() -> float:
+    raw = os.environ.get("BRIDGE_BATCH_DELAY", "").strip()
+    if not raw:
+        return OWNER_BATCH_DELAY
+    try:
+        delay = float(raw)
+    except ValueError:
+        raise ValueError("BRIDGE_BATCH_DELAY должен быть неотрицательным числом.") from None
+    if not math.isfinite(delay) or delay < 0:
+        raise ValueError("BRIDGE_BATCH_DELAY должен быть неотрицательным числом.")
+    return delay
+
+
+@dataclass
+class _BatchItem:
+    message: Message
+    user_id: int
+    sender_name: str
+    kind: str
+    text: str
+    mode: str
+    attachments: list[dict] = field(default_factory=list)
+
+
+@dataclass
+class _PendingBatch:
+    items: list[_BatchItem] = field(default_factory=list)
+    timer: asyncio.Task | None = None
 
 
 @dataclass(frozen=True)
@@ -147,6 +182,7 @@ class Bridge:
     def __init__(
         self, config: Config, groq: AsyncGroq, http: httpx.AsyncClient,
         files: SiteFiles | None = None, modes: Modes | None = None,
+        batch_delay: float = OWNER_BATCH_DELAY,
     ):
         self.config = config
         self.groq = groq
@@ -154,6 +190,10 @@ class Bridge:
         # Без сайта с вебхуками гостю неоткуда скачать файл, и вложения не принимаются.
         self.files = files
         self.modes = modes or Modes()
+        self.batch_delay = batch_delay
+        self._batches: dict[int, _PendingBatch] = {}
+        self._preparing: dict[int, int] = {}
+        self._inflight: set[asyncio.Task] = set()
 
     async def authorized(self, message: Message) -> bool:
         user = message.from_user
@@ -334,50 +374,194 @@ class Bridge:
                 "⏳ Спросил статус, ответ придёт сюда", "❌ Не удалось запросить статус",
             )
 
+    async def react(self, message: Message):
+        try:
+            await message.set_reaction(OWNER_REACTION)
+        except TelegramError as exc:
+            LOG.warning("Не удалось поставить реакцию: %s", type(exc).__name__)
+
+    def _build_batch_payload(self, chat_id: int, items: list[_BatchItem]) -> dict:
+        last = items[-1]
+        kinds = {item.kind for item in items}
+        kind = items[0].kind if len(kinds) == 1 else "text"
+        text = "\n\n".join(item.text for item in items if item.text)
+        attachments = [attachment for item in items for attachment in item.attachments]
+        payload = {
+            "source": "telegram",
+            "kind": kind,
+            "chat_id": chat_id,
+            "message_id": last.message.message_id,
+            "from": last.sender_name,
+            "text": text,
+            "mode": last.mode,
+        }
+        if len(items) > 1:
+            payload["message_ids"] = [item.message.message_id for item in items]
+        if attachments:
+            payload["attachments"] = attachments
+        return payload
+
+    async def _deliver_owner_batch(self, chat_id: int, items: list[_BatchItem]):
+        last = items[-1]
+        payload = self._build_batch_payload(chat_id, items)
+        thinking = None
+        try:
+            thinking = await last.message.reply_text(THINKING_TEXT)
+        except TelegramError as exc:
+            LOG.warning("Не удалось отправить статус «Думаю»: %s", type(exc).__name__)
+        else:
+            if thinking is not None and isinstance(getattr(thinking, "message_id", None), int):
+                payload["thinking_message_id"] = thinking.message_id
+
+        try:
+            await self.forward(self.webhook_for(last.user_id), payload)
+        except httpx.HTTPError as exc:
+            LOG.warning("Не удалось передать сообщение (%s): %s", payload["kind"], type(exc).__name__)
+            error_text = f"❌ Не удалось передать задачу{self.destination(last.user_id)}."
+            if thinking is not None:
+                try:
+                    await thinking.edit_text(error_text)
+                    return
+                except TelegramError:
+                    pass
+            with contextlib.suppress(TelegramError):
+                await last.message.reply_text(error_text)
+
+    def _schedule_batch(self, chat_id: int, batch: _PendingBatch):
+        if batch.timer is not None:
+            batch.timer.cancel()
+        task = asyncio.create_task(self._flush_after_delay(chat_id, batch))
+        batch.timer = task
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+
+    def _pause_batch(self, chat_id: int):
+        batch = self._batches.get(chat_id)
+        if batch is not None and batch.timer is not None:
+            batch.timer.cancel()
+            batch.timer = None
+
+    async def _flush_after_delay(self, chat_id: int, batch: _PendingBatch):
+        try:
+            await asyncio.sleep(self.batch_delay)
+        except asyncio.CancelledError:
+            return
+        if self._batches.get(chat_id) is not batch or self._preparing.get(chat_id, 0) > 0:
+            return
+        del self._batches[chat_id]
+        try:
+            await self._deliver_owner_batch(chat_id, batch.items)
+        except Exception as exc:
+            LOG.error("Ошибка при отправке пакета чата %s: %s", chat_id, type(exc).__name__)
+
+    async def enqueue_owner_item(self, item: _BatchItem):
+        chat_id = item.message.chat.id
+        if self.batch_delay <= 0:
+            await self._deliver_owner_batch(chat_id, [item])
+            return
+        batch = self._batches.get(chat_id)
+        if batch is None:
+            batch = _PendingBatch()
+            self._batches[chat_id] = batch
+        batch.items.append(item)
+        if self._preparing.get(chat_id, 0) == 0:
+            self._schedule_batch(chat_id, batch)
+
+    async def flush_all(self):
+        pending = list(self._batches.items())
+        self._batches.clear()
+        for chat_id, batch in pending:
+            if batch.timer is not None:
+                batch.timer.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await batch.timer
+            await self._deliver_owner_batch(chat_id, batch.items)
+        if self._inflight:
+            await asyncio.gather(*list(self._inflight), return_exceptions=True)
+
     async def handle_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         message = update.message
         if not message or not await self.authorized(message):
             return
         sender = message.from_user
-        payload = self.payload(message, "text", message.text or message.caption or "")
-        if message.document or message.photo:
-            media = message.document or message.photo[-1]
-            name = (message.document.file_name or "document") if message.document else "photo.jpg"
-            if sender.id in self.config.guests:
-                attachment = await self.guest_attachment(message, name)
-                if attachment is None:
-                    return
-            else:
-                attachment = {"file_id": media.file_id, "file_name": name}
-            payload["attachments"] = [attachment]
-
-        if message.voice or message.audio or message.video_note:
-            try:
-                transcript = await self.transcribe(message)
-            except Exception as exc:
-                LOG.warning("Не удалось распознать сообщение: %s", type(exc).__name__)
-                await message.reply_text("❌ Не удалось распознать голосовое сообщение.")
-                return
-            if not transcript:
-                await message.reply_text("❌ В голосовом сообщении не удалось разобрать речь.")
-                return
-            echo = f"🎙 {transcript}"
-            text = f"{message.caption}\n\n{echo}" if message.caption else transcript
-            payload.update(kind="voice", text=text)
-            for chunk in split_text(echo):
-                await message.reply_text(chunk)
-        elif not (payload["text"] or payload.get("attachments")):
+        is_owner = sender.id in self.config.owner_ids
+        has_content = bool(
+            message.text or message.caption or message.document or message.photo
+            or message.voice or message.audio or message.video_note
+        )
+        if not has_content:
             return
+        chat_id = message.chat.id
+        if is_owner and self.batch_delay > 0:
+            self._preparing[chat_id] = self._preparing.get(chat_id, 0) + 1
+            self._pause_batch(chat_id)
+        try:
+            if is_owner:
+                await self.react(message)
 
-        await self.deliver(message, payload, "✅ Передал задачу", "❌ Не удалось передать задачу")
+            payload = self.payload(message, "text", message.text or message.caption or "")
+            if message.document or message.photo:
+                media = message.document or message.photo[-1]
+                name = (message.document.file_name or "document") if message.document else "photo.jpg"
+                if sender.id in self.config.guests:
+                    attachment = await self.guest_attachment(message, name)
+                    if attachment is None:
+                        return
+                else:
+                    attachment = {"file_id": media.file_id, "file_name": name}
+                payload["attachments"] = [attachment]
+
+            if message.voice or message.audio or message.video_note:
+                try:
+                    transcript = await self.transcribe(message)
+                except Exception as exc:
+                    LOG.warning("Не удалось распознать сообщение: %s", type(exc).__name__)
+                    await message.reply_text("❌ Не удалось распознать голосовое сообщение.")
+                    return
+                if not transcript:
+                    await message.reply_text("❌ В голосовом сообщении не удалось разобрать речь.")
+                    return
+                echo = f"🎙 {transcript}"
+                text = f"{message.caption}\n\n{echo}" if message.caption else transcript
+                payload.update(kind="voice", text=text)
+                for chunk in split_text(echo):
+                    await message.reply_text(chunk)
+            elif not (payload["text"] or payload.get("attachments")):
+                return
+
+            if is_owner:
+                item = _BatchItem(
+                    message=message,
+                    user_id=sender.id,
+                    sender_name=sender.username or sender.full_name,
+                    kind=payload["kind"],
+                    text=payload["text"],
+                    mode=payload["mode"],
+                    attachments=payload.get("attachments", []),
+                )
+                await self.enqueue_owner_item(item)
+                return
+
+            await self.deliver(message, payload, "✅ Передал задачу", "❌ Не удалось передать задачу")
+        finally:
+            if is_owner and self.batch_delay > 0:
+                remaining = self._preparing.get(chat_id, 0) - 1
+                if remaining > 0:
+                    self._preparing[chat_id] = remaining
+                else:
+                    self._preparing.pop(chat_id, None)
+                    batch = self._batches.get(chat_id)
+                    if batch is not None and batch.timer is None:
+                        self._schedule_batch(chat_id, batch)
 
 
 def build_application(config: Config) -> Application:
     groq = AsyncGroq(api_key=config.groq_key, timeout=60)
     http = httpx.AsyncClient(timeout=15)
-    bridge = Bridge(config, groq, http, SiteFiles.from_env(), Modes.from_env())
+    bridge = Bridge(config, groq, http, SiteFiles.from_env(), Modes.from_env(), batch_delay=parse_batch_delay())
 
     async def shutdown(application: Application):
+        await bridge.flush_all()
         await groq.close()
         await http.aclose()
 

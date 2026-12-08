@@ -9,31 +9,38 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from telegram import Update
+from telegram.error import TelegramError
 from telegram.request import HTTPXRequest
 
 from site_files import SiteFiles
 from bridge import (
-    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, STATUS_REQUEST, Bridge, Config,
-    Modes, Webhook, build_application,
+    GUEST_FILE_TOO_BIG, GUEST_NO_FILES, GUEST_PENDING, MERGE_FAILED, MERGE_FORBIDDEN, OWNER_BATCH_DELAY,
+    OWNER_REACTION, STATUS_REQUEST, THINKING_TEXT, Bridge, Config, Modes, Webhook, build_application,
+    parse_batch_delay,
 )
 from telegram_common import merge_callback
 
 
 def make_message(user_id=111, **fields):
+    thinking = SimpleNamespace(message_id=99, edit_text=AsyncMock())
+    defaults = {"message_id": 42} | dict.fromkeys(
+        ("text", "caption", "voice", "audio", "video_note", "document", "photo")
+    )
     return SimpleNamespace(
         chat=SimpleNamespace(id=user_id, type="private"),
         from_user=SimpleNamespace(id=user_id, is_bot=False, username="owner", full_name="Owner Name"),
-        message_id=42, reply_text=AsyncMock(),
-        **dict.fromkeys(("text", "caption", "voice", "audio", "video_note", "document", "photo")) | fields,
+        reply_text=AsyncMock(return_value=thinking),
+        set_reaction=AsyncMock(),
+        **defaults | fields,
     )
 
 
 GUESTS = {444: Webhook("https://guest.example/hook", "guest-secret"), 555: None}
 
 
-def make_bridge(transport, groq=None, files=None, modes=None):
+def make_bridge(transport, groq=None, files=None, modes=None, batch_delay=0):
     config = Config("123:fake", "fake", (111, 222), "https://devin.example/hook", "fake-secret", GUESTS)
-    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files, modes)
+    return Bridge(config, groq, httpx.AsyncClient(transport=httpx.MockTransport(transport)), files, modes, batch_delay=batch_delay)
 
 
 def route(bridge, message):
@@ -78,11 +85,18 @@ def test_owner_and_guest_reach_only_their_own_webhook(user_id, url, secret, mode
         return httpx.Response(204)
 
     route(make_bridge(post, groq), message)
-    assert requests == [(url, secret, {
+    expected_payload = {
         "source": "telegram", "kind": kind, "chat_id": user_id,
         "message_id": 42, "from": "owner", "text": "Собери APK", "mode": mode,
-    })]
-    assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+    }
+    if user_id == 111:
+        expected_payload["thinking_message_id"] = 99
+        message.set_reaction.assert_awaited_once_with(OWNER_REACTION)
+        assert message.reply_text.await_args.args == (THINKING_TEXT,)
+    else:
+        message.set_reaction.assert_not_awaited()
+        assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+    assert requests == [(url, secret, expected_payload)]
 
 
 def press(bridge, user_id, *texts):
@@ -394,7 +408,7 @@ def test_transcribes_and_echoes_before_forwarding(field, file_name, caption):
     groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=create)))
 
     def post(request):
-        message.reply_text.assert_awaited_once_with("🎙 Собери APK")
+        assert [call.args for call in message.reply_text.await_args_list] == [("🎙 Собери APK",), (THINKING_TEXT,)]
         assert request.method == "POST"
         assert request.headers["X-Webhook-Secret"] == "fake-secret"
         assert json.loads(request.content) == {
@@ -402,13 +416,15 @@ def test_transcribes_and_echoes_before_forwarding(field, file_name, caption):
             "message_id": 42, "from": "owner",
             "text": "Это обновление приложения\n\n🎙 Собери APK" if caption else "Собери APK",
             "mode": "ultra",
+            "thinking_message_id": 99,
         }
         return httpx.Response(204)
 
     route(make_bridge(post, groq), message)
+    message.set_reaction.assert_awaited_once_with(OWNER_REACTION)
     create.assert_awaited_once_with(file=(file_name, b"audio"), model="whisper-large-v3")
     assert message.reply_text.await_count == 2
-    assert message.reply_text.await_args.args == ("✅ Передал задачу",)
+    assert message.reply_text.await_args.args == (THINKING_TEXT,)
 
 
 def test_document_metadata_and_failed_webhook():
@@ -421,18 +437,24 @@ def test_document_metadata_and_failed_webhook():
             "source": "telegram", "kind": "text", "chat_id": 111,
             "message_id": 42, "from": "Owner Name", "text": "Смотри файл", "mode": "ultra",
             "attachments": [{"file_id": "document-id", "file_name": "task.txt"}],
+            "thinking_message_id": 99,
         }
         return httpx.Response(403)
 
     route(make_bridge(post), message)
-    message.reply_text.assert_awaited_once_with("❌ Не удалось передать задачу в Software Factory.")
+    message.set_reaction.assert_awaited_once_with(OWNER_REACTION)
+    message.reply_text.assert_awaited_once()
+    assert message.reply_text.await_args.args == (THINKING_TEXT,)
+    message.reply_text.return_value.edit_text.assert_awaited_once_with(
+        "❌ Не удалось передать задачу в Software Factory."
+    )
 
 
 @pytest.mark.parametrize(
     ("text", "reply", "forwarded"),
     [
-        ("Собери APK", "✅ Передал задачу", True),
-        ("/health check APK", "✅ Передал задачу", True),
+        ("Собери APK", THINKING_TEXT, True),
+        ("/health check APK", THINKING_TEXT, True),
         ("/id", "Ваш Telegram ID: 111", False),
         (
             "/start",
@@ -442,16 +464,17 @@ def test_document_metadata_and_failed_webhook():
         ),
         ("📊 Статус", "⏳ Спросил статус, ответ придёт сюда", "status"),
         ("/status", "⏳ Спросил статус, ответ придёт сюда", "status"),
-        ("📊 Статус проекта?", "✅ Передал задачу", True),
+        ("📊 Статус проекта?", THINKING_TEXT, True),
         ("/mode", "Сейчас режим: Ультра. Выберите режим для новых задач:", False),
         ("🚀 Нормал", "Режим: Нормал. Новые задачи пойдут в нём.", False),
-        ("🚀 Нормал и побыстрее", "✅ Передал задачу", True),
+        ("🚀 Нормал и побыстрее", THINKING_TEXT, True),
     ],
 )
 def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, text, reply, forwarded):
     monkeypatch.setenv("BRIDGE_MODES_FILE", str(tmp_path / "modes.json"))
     received = []
     telegram_calls = []
+    reactions = []
 
     class Webhook(BaseHTTPRequestHandler):
         def do_POST(self):
@@ -470,9 +493,12 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, tex
         endpoint = url.rsplit("/", 1)[-1]
         if endpoint == "getMe":
             result = bot
+        elif endpoint == "setMessageReaction":
+            reactions.append(request_data.parameters)
+            result = True
         elif endpoint == "sendMessage":
             telegram_calls.append(request_data.parameters)
-            result = {**message, "from": bot, "text": request_data.parameters["text"]}
+            result = {**message, "message_id": 99, "from": bot, "text": request_data.parameters["text"]}
         else:
             pytest.fail(f"unexpected Telegram call: {endpoint}")
         return 200, json.dumps({"ok": True, "result": result}).encode()
@@ -515,10 +541,17 @@ def test_application_dispatches_text_to_local_webhook(monkeypatch, tmp_path, tex
             thread.join()
 
     kind, sent = ("status", STATUS_REQUEST) if forwarded == "status" else ("text", text)
-    expected = [("/hook", "fake-secret", {
+    expected_payload = {
         "source": "telegram", "kind": kind, "chat_id": 111,
         "message_id": 42, "from": "owner", "text": sent, "mode": "ultra",
-    })]
+    }
+    if forwarded is True:
+        expected_payload["thinking_message_id"] = 99
+        assert len(reactions) == 1
+        assert reactions[0]["chat_id"] == 111 and reactions[0]["message_id"] == 42
+    else:
+        assert reactions == []
+    expected = [("/hook", "fake-secret", expected_payload)]
     assert received == (expected if forwarded else [])
     assert [(call["chat_id"], call["text"]) for call in telegram_calls] == [
         (111, reply),
@@ -632,3 +665,214 @@ def test_malformed_merge_button_is_ignored(monkeypatch, tmp_path):
     received, calls = press_merge(monkeypatch, tmp_path, data="merge:not a pr")
     assert received == []
     assert calls == [("answerCallbackQuery", {"callback_query_id": "cb1"})]
+
+
+def test_owner_batching_combines_rapid_messages_and_attachments_into_one_webhook():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=0.05)
+    m1 = make_message(111, message_id=10, text="Первое сообщение")
+    m2 = make_message(111, message_id=11, caption="Вот первый скрин", photo=[SimpleNamespace(file_id="photo-1")])
+    m3 = make_message(111, message_id=12, photo=[SimpleNamespace(file_id="photo-2")])
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=m1), None)
+            await bridge.handle_message(SimpleNamespace(message=m2), None)
+            await bridge.handle_message(SimpleNamespace(message=m3), None)
+            # Реакция ставится мгновенно, а вебхук ждёт окончания окна дебаунса.
+            assert requests == []
+            for msg in (m1, m2, m3):
+                msg.set_reaction.assert_awaited_once_with(OWNER_REACTION)
+            await asyncio.sleep(0.12)
+
+    asyncio.run(run())
+    assert requests == [{
+        "source": "telegram",
+        "kind": "text",
+        "chat_id": 111,
+        "message_id": 12,
+        "message_ids": [10, 11, 12],
+        "from": "owner",
+        "text": "Первое сообщение\n\nВот первый скрин",
+        "mode": "ultra",
+        "attachments": [
+            {"file_id": "photo-1", "file_name": "photo.jpg"},
+            {"file_id": "photo-2", "file_name": "photo.jpg"},
+        ],
+        "thinking_message_id": 99,
+    }]
+    m1.reply_text.assert_not_awaited()
+    m2.reply_text.assert_not_awaited()
+    m3.reply_text.assert_awaited_once()
+    assert m3.reply_text.await_args.args == (THINKING_TEXT,)
+
+
+def test_owner_batching_resets_timer_and_isolates_owner_chats():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=0.06)
+    a1 = make_message(111, message_id=1, text="часть 1")
+    a2 = make_message(111, message_id=2, text="часть 2")
+    b1 = make_message(222, message_id=3, text="другой владелец")
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=a1), None)
+            await bridge.handle_message(SimpleNamespace(message=b1), None)
+            await asyncio.sleep(0.03)
+            # Новое сообщение в чат 111 сдвигает его таймер, но не трогает чат 222.
+            await bridge.handle_message(SimpleNamespace(message=a2), None)
+            await asyncio.sleep(0.04)
+            assert [req["chat_id"] for req in requests] == [222]
+            await asyncio.sleep(0.05)
+
+    asyncio.run(run())
+    assert [req["chat_id"] for req in requests] == [222, 111]
+    assert requests[0]["text"] == "другой владелец"
+    assert requests[1]["text"] == "часть 1\n\nчасть 2"
+    assert requests[1]["message_ids"] == [1, 2]
+
+
+def test_guest_messages_are_not_batched_or_reacted():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=OWNER_BATCH_DELAY)
+    g1 = make_message(444, message_id=20, text="первое")
+    g2 = make_message(444, message_id=21, text="второе")
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=g1), None)
+            await bridge.handle_message(SimpleNamespace(message=g2), None)
+
+    asyncio.run(run())
+    assert [req["text"] for req in requests] == ["первое", "второе"]
+    assert all("thinking_message_id" not in req for req in requests)
+    g1.set_reaction.assert_not_awaited()
+    g2.set_reaction.assert_not_awaited()
+    assert g1.reply_text.await_args.args == ("✅ Передал задачу",)
+    assert g2.reply_text.await_args.args == ("✅ Передал задачу",)
+
+
+def test_owner_reaction_or_thinking_error_does_not_block_forwarding():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    message = make_message(111, text="важная задача")
+    message.set_reaction = AsyncMock(side_effect=TelegramError("reaction unsupported"))
+    message.reply_text = AsyncMock(side_effect=TelegramError("send failed"))
+
+    route(make_bridge(post), message)
+    assert requests == [{
+        "source": "telegram",
+        "kind": "text",
+        "chat_id": 111,
+        "message_id": 42,
+        "from": "owner",
+        "text": "важная задача",
+        "mode": "ultra",
+    }]
+
+
+def test_owner_batch_flushes_once_on_shutdown():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=OWNER_BATCH_DELAY)
+    m1 = make_message(111, message_id=1, text="перед рестартом")
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=m1), None)
+            assert requests == []
+            await bridge.flush_all()
+            await bridge.flush_all()
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert requests[0]["text"] == "перед рестартом"
+
+
+def test_batch_delay_env_validation(monkeypatch):
+    monkeypatch.delenv("BRIDGE_BATCH_DELAY", raising=False)
+    assert parse_batch_delay() == 3.0
+    monkeypatch.setenv("BRIDGE_BATCH_DELAY", "1.5")
+    assert parse_batch_delay() == 1.5
+    for bad in ("-1", "abc", "nan", "inf"):
+        monkeypatch.setenv("BRIDGE_BATCH_DELAY", bad)
+        with pytest.raises(ValueError, match="BRIDGE_BATCH_DELAY"):
+            parse_batch_delay()
+
+
+def test_slow_voice_followup_stays_in_same_owner_batch():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    async def slow_transcribe(**kwargs):
+        await asyncio.sleep(0.08)
+        return SimpleNamespace(text="и вот голосовое пояснение")
+
+    file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(b"audio")))
+    media = SimpleNamespace(get_file=AsyncMock(return_value=file))
+    groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=AsyncMock(side_effect=slow_transcribe))))
+    bridge = make_bridge(post, groq=groq, batch_delay=0.05)
+    m1 = make_message(111, message_id=10, text="Вот баг")
+    m2 = make_message(111, message_id=11, voice=media)
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=m1), None)
+            await asyncio.sleep(0.02)
+            # Голосовое приходит внутри окна, но расшифровывается дольше batch_delay.
+            await bridge.handle_message(SimpleNamespace(message=m2), None)
+            assert requests == []
+            await asyncio.sleep(0.09)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert requests[0]["text"] == "Вот баг\n\nи вот голосовое пояснение"
+    assert requests[0]["message_ids"] == [10, 11]
+
+
+def test_mode_change_during_batch_window_does_not_overwrite_queued_task_mode():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=0.05)
+    task_msg = make_message(111, message_id=10, text="Задача в ультра")
+    mode_msg = make_message(111, message_id=11, text="🚀 Нормал")
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=task_msg), None)
+            await bridge.choose_mode(SimpleNamespace(message=mode_msg), None)
+            await asyncio.sleep(0.09)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert requests[0]["mode"] == "ultra"
