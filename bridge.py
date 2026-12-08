@@ -405,7 +405,7 @@ class Bridge:
         payload = self._build_batch_payload(chat_id, items)
         thinking = None
         try:
-            thinking = await last.message.reply_text(THINKING_TEXT, reply_markup=STATUS_KEYBOARD)
+            thinking = await last.message.reply_text(THINKING_TEXT)
         except TelegramError as exc:
             LOG.warning("Не удалось отправить статус «Думаю»: %s", type(exc).__name__)
         else:
