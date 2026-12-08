@@ -854,3 +854,25 @@ def test_slow_voice_followup_stays_in_same_owner_batch():
     assert len(requests) == 1
     assert requests[0]["text"] == "Вот баг\n\nи вот голосовое пояснение"
     assert requests[0]["message_ids"] == [10, 11]
+
+
+def test_mode_change_during_batch_window_does_not_overwrite_queued_task_mode():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    bridge = make_bridge(post, batch_delay=0.05)
+    task_msg = make_message(111, message_id=10, text="Задача в ультра")
+    mode_msg = make_message(111, message_id=11, text="🚀 Нормал")
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=task_msg), None)
+            await bridge.choose_mode(SimpleNamespace(message=mode_msg), None)
+            await asyncio.sleep(0.09)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert requests[0]["mode"] == "ultra"

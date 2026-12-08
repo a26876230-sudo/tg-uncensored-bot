@@ -393,7 +393,7 @@ class Bridge:
             "message_id": last.message.message_id,
             "from": last.sender_name,
             "text": text,
-            "mode": self.mode(last.user_id),
+            "mode": last.mode,
         }
         if len(items) > 1:
             payload["message_ids"] = [item.message.message_id for item in items]
