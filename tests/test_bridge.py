@@ -96,7 +96,20 @@ def test_stranger_is_answered_once_per_cooldown_and_never_forwarded(tmp_path):
 def test_unreadable_denials_file_answers_again(tmp_path, content):
     path = tmp_path / "denials.json"
     path.write_text(content)
-    assert Denials(path).should_notify(333)
+    assert Denials(path).due(333)
+
+
+def test_failed_refusal_is_retried_on_next_message(tmp_path):
+    path = tmp_path / "denials.json"
+    bridge = make_bridge(lambda request: pytest.fail("unexpected webhook"), denials=Denials(path))
+    failed = make_message(333, text="Привет")
+    failed.reply_text.side_effect = TelegramError("Timed out")
+    with pytest.raises(TelegramError):
+        route(bridge, failed)
+    assert not path.exists()
+    retry = make_message(333, text="Привет")
+    route(make_bridge(lambda request: pytest.fail("unexpected webhook"), denials=Denials(path)), retry)
+    retry.reply_text.assert_awaited_once_with(NO_ACCESS.format(user_id=333))
 
 
 def make_voice(transcript):

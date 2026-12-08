@@ -206,24 +206,23 @@ class Denials:
     def from_env(cls):
         return cls(Path(os.environ.get("BRIDGE_DENIALS_FILE", "").strip() or ".bridge-denials.json"))
 
-    def should_notify(self, user_id: int) -> bool:
-        """Отмечает ответ и сообщает, пора ли снова написать этому человеку."""
-        now = self.clock()
+    def due(self, user_id: int) -> bool:
         last = self.notified.get(str(user_id))
-        if last is not None and 0 <= now - last < self.cooldown:
-            return False
+        return last is None or not 0 <= self.clock() - last < self.cooldown
+
+    def record(self, user_id: int):
+        now = self.clock()
         self.notified = {user: at for user, at in self.notified.items() if 0 <= now - at < self.cooldown}
         self.notified[str(user_id)] = now
-        if self.path is not None:
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                draft = self.path.with_name(self.path.name + ".tmp")
-                draft.write_text(json.dumps(self.notified))
-                draft.replace(self.path)
-            except OSError as exc:
-                LOG.warning("Не удалось сохранить отказы: %s", type(exc).__name__)
-        return True
-
+        if self.path is None:
+            return
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            draft = self.path.with_name(self.path.name + ".tmp")
+            draft.write_text(json.dumps(self.notified))
+            draft.replace(self.path)
+        except OSError as exc:
+            LOG.warning("Не удалось сохранить отказы: %s", type(exc).__name__)
 
 def merge_keyboard(pr_url: str) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([[InlineKeyboardButton(MERGE_BUTTON, callback_data=merge_callback(pr_url))]])
@@ -254,8 +253,9 @@ class Bridge:
         if user.id in self.config.owner_ids:
             return True
         if user.id not in self.config.guests:
-            if self.denials.should_notify(user.id):
+            if self.denials.due(user.id):
                 await message.reply_text(NO_ACCESS.format(user_id=user.id))
+                self.denials.record(user.id)
             else:
                 LOG.info("Посторонний %s снова написал: отказ уже отправлен", user.id)
             return False
