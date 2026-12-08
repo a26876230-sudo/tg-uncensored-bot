@@ -821,3 +821,36 @@ def test_batch_delay_env_validation(monkeypatch):
         monkeypatch.setenv("BRIDGE_BATCH_DELAY", bad)
         with pytest.raises(ValueError, match="BRIDGE_BATCH_DELAY"):
             parse_batch_delay()
+
+
+def test_slow_voice_followup_stays_in_same_owner_batch():
+    requests = []
+
+    def post(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(204)
+
+    async def slow_transcribe(**kwargs):
+        await asyncio.sleep(0.08)
+        return SimpleNamespace(text="и вот голосовое пояснение")
+
+    file = SimpleNamespace(download_as_bytearray=AsyncMock(return_value=bytearray(b"audio")))
+    media = SimpleNamespace(get_file=AsyncMock(return_value=file))
+    groq = SimpleNamespace(audio=SimpleNamespace(transcriptions=SimpleNamespace(create=AsyncMock(side_effect=slow_transcribe))))
+    bridge = make_bridge(post, groq=groq, batch_delay=0.05)
+    m1 = make_message(111, message_id=10, text="Вот баг")
+    m2 = make_message(111, message_id=11, voice=media)
+
+    async def run():
+        async with bridge.http:
+            await bridge.handle_message(SimpleNamespace(message=m1), None)
+            await asyncio.sleep(0.02)
+            # Голосовое приходит внутри окна, но расшифровывается дольше batch_delay.
+            await bridge.handle_message(SimpleNamespace(message=m2), None)
+            assert requests == []
+            await asyncio.sleep(0.09)
+
+    asyncio.run(run())
+    assert len(requests) == 1
+    assert requests[0]["text"] == "Вот баг\n\nи вот голосовое пояснение"
+    assert requests[0]["message_ids"] == [10, 11]

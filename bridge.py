@@ -192,6 +192,7 @@ class Bridge:
         self.modes = modes or Modes()
         self.batch_delay = batch_delay
         self._batches: dict[int, _PendingBatch] = {}
+        self._preparing: dict[int, int] = {}
         self._inflight: set[asyncio.Task] = set()
 
     async def authorized(self, message: Message) -> bool:
@@ -426,12 +427,26 @@ class Bridge:
             with contextlib.suppress(TelegramError):
                 await last.message.reply_text(error_text)
 
+    def _schedule_batch(self, chat_id: int, batch: _PendingBatch):
+        if batch.timer is not None:
+            batch.timer.cancel()
+        task = asyncio.create_task(self._flush_after_delay(chat_id, batch))
+        batch.timer = task
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+
+    def _pause_batch(self, chat_id: int):
+        batch = self._batches.get(chat_id)
+        if batch is not None and batch.timer is not None:
+            batch.timer.cancel()
+            batch.timer = None
+
     async def _flush_after_delay(self, chat_id: int, batch: _PendingBatch):
         try:
             await asyncio.sleep(self.batch_delay)
         except asyncio.CancelledError:
             return
-        if self._batches.get(chat_id) is not batch:
+        if self._batches.get(chat_id) is not batch or self._preparing.get(chat_id, 0) > 0:
             return
         del self._batches[chat_id]
         try:
@@ -449,12 +464,8 @@ class Bridge:
             batch = _PendingBatch()
             self._batches[chat_id] = batch
         batch.items.append(item)
-        if batch.timer is not None:
-            batch.timer.cancel()
-        task = asyncio.create_task(self._flush_after_delay(chat_id, batch))
-        batch.timer = task
-        self._inflight.add(task)
-        task.add_done_callback(self._inflight.discard)
+        if self._preparing.get(chat_id, 0) == 0:
+            self._schedule_batch(chat_id, batch)
 
     async def flush_all(self):
         pending = list(self._batches.items())
@@ -480,53 +491,68 @@ class Bridge:
         )
         if not has_content:
             return
-        if is_owner:
-            await self.react(message)
+        chat_id = message.chat.id
+        if is_owner and self.batch_delay > 0:
+            self._preparing[chat_id] = self._preparing.get(chat_id, 0) + 1
+            self._pause_batch(chat_id)
+        try:
+            if is_owner:
+                await self.react(message)
 
-        payload = self.payload(message, "text", message.text or message.caption or "")
-        if message.document or message.photo:
-            media = message.document or message.photo[-1]
-            name = (message.document.file_name or "document") if message.document else "photo.jpg"
-            if sender.id in self.config.guests:
-                attachment = await self.guest_attachment(message, name)
-                if attachment is None:
+            payload = self.payload(message, "text", message.text or message.caption or "")
+            if message.document or message.photo:
+                media = message.document or message.photo[-1]
+                name = (message.document.file_name or "document") if message.document else "photo.jpg"
+                if sender.id in self.config.guests:
+                    attachment = await self.guest_attachment(message, name)
+                    if attachment is None:
+                        return
+                else:
+                    attachment = {"file_id": media.file_id, "file_name": name}
+                payload["attachments"] = [attachment]
+
+            if message.voice or message.audio or message.video_note:
+                try:
+                    transcript = await self.transcribe(message)
+                except Exception as exc:
+                    LOG.warning("Не удалось распознать сообщение: %s", type(exc).__name__)
+                    await message.reply_text("❌ Не удалось распознать голосовое сообщение.")
                     return
-            else:
-                attachment = {"file_id": media.file_id, "file_name": name}
-            payload["attachments"] = [attachment]
-
-        if message.voice or message.audio or message.video_note:
-            try:
-                transcript = await self.transcribe(message)
-            except Exception as exc:
-                LOG.warning("Не удалось распознать сообщение: %s", type(exc).__name__)
-                await message.reply_text("❌ Не удалось распознать голосовое сообщение.")
+                if not transcript:
+                    await message.reply_text("❌ В голосовом сообщении не удалось разобрать речь.")
+                    return
+                echo = f"🎙 {transcript}"
+                text = f"{message.caption}\n\n{echo}" if message.caption else transcript
+                payload.update(kind="voice", text=text)
+                for chunk in split_text(echo):
+                    await message.reply_text(chunk)
+            elif not (payload["text"] or payload.get("attachments")):
                 return
-            if not transcript:
-                await message.reply_text("❌ В голосовом сообщении не удалось разобрать речь.")
+
+            if is_owner:
+                item = _BatchItem(
+                    message=message,
+                    user_id=sender.id,
+                    sender_name=sender.username or sender.full_name,
+                    kind=payload["kind"],
+                    text=payload["text"],
+                    mode=payload["mode"],
+                    attachments=payload.get("attachments", []),
+                )
+                await self.enqueue_owner_item(item)
                 return
-            echo = f"🎙 {transcript}"
-            text = f"{message.caption}\n\n{echo}" if message.caption else transcript
-            payload.update(kind="voice", text=text)
-            for chunk in split_text(echo):
-                await message.reply_text(chunk)
-        elif not (payload["text"] or payload.get("attachments")):
-            return
 
-        if is_owner:
-            item = _BatchItem(
-                message=message,
-                user_id=sender.id,
-                sender_name=sender.username or sender.full_name,
-                kind=payload["kind"],
-                text=payload["text"],
-                mode=payload["mode"],
-                attachments=payload.get("attachments", []),
-            )
-            await self.enqueue_owner_item(item)
-            return
-
-        await self.deliver(message, payload, "✅ Передал задачу", "❌ Не удалось передать задачу")
+            await self.deliver(message, payload, "✅ Передал задачу", "❌ Не удалось передать задачу")
+        finally:
+            if is_owner and self.batch_delay > 0:
+                remaining = self._preparing.get(chat_id, 0) - 1
+                if remaining > 0:
+                    self._preparing[chat_id] = remaining
+                else:
+                    self._preparing.pop(chat_id, None)
+                    batch = self._batches.get(chat_id)
+                    if batch is not None and batch.timer is None:
+                        self._schedule_batch(chat_id, batch)
 
 
 def build_application(config: Config) -> Application:
