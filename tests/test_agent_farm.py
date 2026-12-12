@@ -223,6 +223,51 @@ def test_round_robin_rotates_across_healthy_providers():
     assert seen == ["a.test", "b.test", "c.test"]
 
 
+def test_queued_worker_skips_provider_after_in_flight_429():
+    hits: dict[str, int] = {"p1.test": 0, "p2.test": 0}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        host = request.url.host
+        hits[host] += 1
+        if host == "p1.test":
+            await asyncio.sleep(0.03)
+            return httpx.Response(429, headers={"Retry-After": "30"}, text="rate limited")
+        return _ok_response("from-p2", model="m2")
+
+    specs = [
+        ProviderSpec(
+            name="p1",
+            family="p1",
+            base_url="https://p1.test/v1",
+            api_key="k1",
+            model="m1",
+            max_concurrency=1,
+        ),
+        ProviderSpec(
+            name="p2",
+            family="p2",
+            base_url="https://p2.test/v1",
+            api_key="k2",
+            model="m2",
+            max_concurrency=2,
+        ),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            pool = ProviderPool(specs, http_client=client)
+            r1, r2 = await asyncio.gather(
+                pool.complete([{"role": "user", "content": "one"}], preferred_families=["p1", "p2"]),
+                pool.complete([{"role": "user", "content": "two"}], preferred_families=["p1", "p2"]),
+            )
+            assert r1.provider == "p2"
+            assert r2.provider == "p2"
+
+    asyncio.run(run())
+    assert hits["p1.test"] == 1
+    assert hits["p2.test"] == 2
+
+
 def test_malformed_null_message_falls_back_to_next_provider():
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "bad.test":

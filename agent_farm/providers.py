@@ -438,6 +438,7 @@ class ProviderPool:
         max_tokens: int,
         temperature: float,
         timeout_s: float | None = None,
+        skip_if_cooling: bool = False,
     ) -> tuple[CompletionResult | None, AttemptRecord]:
         spec = state.spec
         eff_max_tokens = spec.effective_max_tokens(max_tokens)
@@ -457,10 +458,19 @@ class ProviderPool:
             "temperature": eff_temperature,
         }
 
-        state.total_requests += 1
         t0 = self._clock()
         try:
             async with state.semaphore:
+                if skip_if_cooling and self._clock() < state.cooldown_until:
+                    return None, AttemptRecord(
+                        provider=spec.name,
+                        model=spec.model,
+                        ok=False,
+                        latency_ms=0.0,
+                        error="Skipped (provider cooling down)",
+                    )
+                state.total_requests += 1
+                t0 = self._clock()
                 response = await self._client.post(
                     spec.endpoint(),
                     headers=headers,
@@ -574,13 +584,17 @@ class ProviderPool:
         candidates = await self._ordered_candidates(preferred_families=preferred_families)
         attempts: list[AttemptRecord] = []
 
-        for state in candidates:
+        for idx, state in enumerate(candidates):
+            has_healthy_fallback = any(
+                self._clock() >= other.cooldown_until for other in candidates[idx + 1 :]
+            )
             result, attempt = await self._call_single(
                 state,
                 messages,
                 max_tokens=max_tokens,
                 temperature=temperature,
                 timeout_s=timeout_s,
+                skip_if_cooling=has_healthy_fallback,
             )
             attempts.append(attempt)
             if result is not None:
