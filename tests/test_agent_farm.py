@@ -38,7 +38,8 @@ def _ok_response(content: str, model: str = "test-model") -> httpx.Response:
 
 def test_load_providers_from_env_all_keys_and_constraints():
     env = {
-        "GROQ_API_KEY": "gsk_a, gsk_b",
+        "GROQ_API_KEY": "gsk_a",
+        "GROQ_API_KEYS": "gsk_b, gsk_a",
         "OPENROUTER_API_KEY": "sk-or-1",
         "UNLEASHED_API_KEY": "ulk_1",
         "SUBQ_API_KEY": "sk-subq-1",

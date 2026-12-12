@@ -189,6 +189,7 @@ def load_providers_from_env(
         *,
         family: str,
         env_var: str,
+        extra_keys_env_var: str | None = None,
         base_url: str,
         model: str,
         max_concurrency: int,
@@ -199,7 +200,14 @@ def load_providers_from_env(
         strip_freepi_footer: bool = False,
         fixed_temperature: float | None = None,
     ) -> None:
-        keys = _split_keys(source.get(env_var))
+        keys: list[str] = []
+        primary = (source.get(env_var) or "").strip()
+        if primary:
+            keys.append(primary)
+        if extra_keys_env_var:
+            for extra in _split_keys(source.get(extra_keys_env_var)):
+                if extra not in keys:
+                    keys.append(extra)
         if not keys:
             return
         eff_timeout = timeout_override if timeout_override is not None else timeout_s
@@ -227,6 +235,7 @@ def load_providers_from_env(
     _add_family(
         family="groq",
         env_var="GROQ_API_KEY",
+        extra_keys_env_var="GROQ_API_KEYS",
         base_url=(source.get("GROQ_BASE_URL") or DEFAULT_GROQ_BASE_URL).strip(),
         model=(source.get("GROQ_MODEL") or DEFAULT_GROQ_MODEL).strip(),
         max_concurrency=2,
@@ -236,6 +245,7 @@ def load_providers_from_env(
     _add_family(
         family="openrouter",
         env_var="OPENROUTER_API_KEY",
+        extra_keys_env_var="OPENROUTER_API_KEYS",
         base_url=(source.get("OPENROUTER_BASE_URL") or DEFAULT_OPENROUTER_BASE_URL).strip(),
         model=(source.get("OPENROUTER_MODEL") or DEFAULT_OPENROUTER_MODEL).strip(),
         max_concurrency=4,
@@ -249,6 +259,7 @@ def load_providers_from_env(
     _add_family(
         family="subq",
         env_var="SUBQ_API_KEY",
+        extra_keys_env_var="SUBQ_API_KEYS",
         base_url=(source.get("SUBQ_BASE_URL") or DEFAULT_SUBQ_BASE_URL).strip(),
         model=(source.get("SUBQ_MODEL") or DEFAULT_SUBQ_MODEL).strip(),
         max_concurrency=4,
@@ -259,6 +270,7 @@ def load_providers_from_env(
     _add_family(
         family="unleashed",
         env_var="UNLEASHED_API_KEY",
+        extra_keys_env_var="UNLEASHED_API_KEYS",
         base_url=(source.get("UNLEASHED_BASE_URL") or DEFAULT_UNLEASHED_BASE_URL).strip(),
         model=(source.get("UNLEASHED_MODEL") or DEFAULT_UNLEASHED_MODEL).strip(),
         max_concurrency=UNLEASHED_MAX_CONCURRENCY,
@@ -267,6 +279,7 @@ def load_providers_from_env(
     _add_family(
         family="freepi",
         env_var="FREEPI_TOKEN",
+        extra_keys_env_var="FREEPI_TOKENS",
         base_url=(source.get("FREEPI_BASE_URL") or DEFAULT_FREEPI_BASE_URL).strip(),
         model=(source.get("FREEPI_MODEL") or DEFAULT_FREEPI_MODEL).strip(),
         max_concurrency=1,
@@ -277,6 +290,7 @@ def load_providers_from_env(
     _add_family(
         family="second_deepseek",
         env_var="SECOND_DEEPSEEK_KEY",
+        extra_keys_env_var="SECOND_DEEPSEEK_KEYS",
         base_url=(source.get("SECOND_DEEPSEEK_BASE_URL") or DEFAULT_SECOND_DEEPSEEK_BASE_URL).strip(),
         model=(source.get("SECOND_DEEPSEEK_MODEL") or DEFAULT_SECOND_DEEPSEEK_MODEL).strip(),
         max_concurrency=2,
@@ -285,6 +299,7 @@ def load_providers_from_env(
     _add_family(
         family="kaminet",
         env_var="KAMINET_API_KEY",
+        extra_keys_env_var="KAMINET_API_KEYS",
         base_url=(source.get("KAMINET_BASE_URL") or DEFAULT_KAMINET_BASE_URL).strip(),
         model=(
             source.get("KAMINET_CHAT_MODEL")
