@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, quote
 
 from dotenv import load_dotenv
 from telegram import InputFile, Update
-from telegram.error import TelegramError
+from telegram.error import InvalidToken, TelegramError
 
 import bot
 import bridge
@@ -201,15 +201,26 @@ class TelegramWebhooks:
         async with AsyncExitStack() as stack:
             if self.replies and self.replies.files:
                 stack.callback(asyncio.create_task(self.expire_files()).cancel)
-            try:
-                for application, _ in self.routes.values():
-                    if application.post_shutdown:
-                        stack.push_async_callback(application.post_shutdown, application)
-                    await stack.enter_async_context(application)
-                    await application.start()
-                    stack.push_async_callback(application.stop)
-            except Exception as exc:
-                LOG.error("Could not initialize Telegram webhooks: %s", type(exc).__name__)
+            # Один бот с отозванным токеном не должен ронять сайт и второго бота вместе с ним.
+            for path, (application, _) in list(self.routes.items()):
+                async with AsyncExitStack() as starting:
+                    try:
+                        if application.post_shutdown:
+                            starting.push_async_callback(application.post_shutdown, application)
+                        await starting.enter_async_context(application)
+                        await application.start()
+                        starting.push_async_callback(application.stop)
+                    except InvalidToken:
+                        LOG.error("Could not initialize %s: InvalidToken", path)
+                        del self.routes[path]
+                        continue
+                    except Exception as exc:
+                        # Временный сбой: хостинг перезапустит сайт, и оба бота поднимутся снова.
+                        LOG.error("Could not initialize Telegram webhooks: %s", type(exc).__name__)
+                        await send({"type": "lifespan.startup.failed", "message": "Telegram initialization failed"})
+                        return
+                    stack.push_async_exit(starting.pop_all())
+            if not self.routes:
                 await send({"type": "lifespan.startup.failed", "message": "Telegram initialization failed"})
                 return
             await send({"type": "lifespan.startup.complete"})
