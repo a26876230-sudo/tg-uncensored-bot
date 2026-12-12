@@ -514,6 +514,8 @@ class ProviderPool:
             data = response.json()
             choice = data["choices"][0]
             msg = choice["message"]
+            if not isinstance(msg, dict):
+                raise ValueError("Missing or non-object message in completion choice")
             raw_content = msg.get("content")
             if not isinstance(raw_content, str) or not raw_content.strip():
                 raise ValueError("Empty content in completion response")
@@ -525,7 +527,7 @@ class ProviderPool:
                 raise ValueError("Empty content after cleanup")
             actual_model = str(data.get("model") or spec.model)
             usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        except (ValueError, KeyError, IndexError, TypeError) as exc:
+        except (AttributeError, ValueError, KeyError, IndexError, TypeError) as exc:
             self._record_failure(state)
             err = f"Invalid response payload: {exc}"
             LOG.warning("Provider %s returned invalid payload: %s", spec.name, err)

@@ -223,6 +223,29 @@ def test_round_robin_rotates_across_healthy_providers():
     assert seen == ["a.test", "b.test", "c.test"]
 
 
+def test_malformed_null_message_falls_back_to_next_provider():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "bad.test":
+            return httpx.Response(200, json={"choices": [{"index": 0, "message": None}]})
+        return _ok_response("recovered", model="good-model")
+
+    specs = [
+        ProviderSpec(name="bad", family="bad", base_url="https://bad.test/v1", api_key="k1", model="m1"),
+        ProviderSpec(name="good", family="good", base_url="https://good.test/v1", api_key="k2", model="m2"),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            pool = ProviderPool(specs, http_client=client)
+            res = await pool.complete([{"role": "user", "content": "hi"}])
+            assert res.provider == "good"
+            assert res.content == "recovered"
+            assert len(res.attempts) == 2
+            assert res.attempts[0].ok is False
+
+    asyncio.run(run())
+
+
 def test_all_providers_failed_raises_with_attempts():
     async def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, text="boom")
