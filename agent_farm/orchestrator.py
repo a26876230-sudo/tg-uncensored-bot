@@ -215,11 +215,10 @@ class MultiAgentOrchestrator:
             )
 
         synth_messages = build_synthesizer_messages(task, successful_outputs, context=context)
-        synth_tokens = max(SYNTHESIZER_AGENT.max_tokens, max_tokens or 0)
         synth_result = await self._run_profile(
             SYNTHESIZER_AGENT,
             synth_messages,
-            max_tokens=synth_tokens,
+            max_tokens=max_tokens,
             temperature=temperature,
             timeout_s=timeout_s,
         )

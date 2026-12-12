@@ -337,6 +337,36 @@ def test_orchestrator_runs_workers_in_parallel_and_synthesizes():
     assert peak_workers >= 2
 
 
+def test_orchestrator_honors_explicit_max_tokens_for_synthesizer():
+    seen_max_tokens: list[int] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_max_tokens.append(body["max_tokens"])
+        if "Lead Architect synthesizing" in body["messages"][0]["content"]:
+            return _ok_response(json.dumps({"summary": "Synthesized", "confidence": "high"}))
+        return _ok_response("worker output")
+
+    spec = ProviderSpec(
+        name="unleashed",
+        family="unleashed",
+        base_url="https://unleashed.test/v1",
+        api_key="ulk_1",
+        model="deepseek-v4.1-flash-abliterated",
+        max_concurrency=2,
+    )
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            pool = ProviderPool([spec], http_client=client)
+            orch = MultiAgentOrchestrator(pool)
+            res = await orch.run("Short task", roles=["research"], max_tokens=600)
+            assert res.synthesizer.ok is True
+
+    asyncio.run(run())
+    assert seen_max_tokens == [600, 600]
+
+
 def test_cli_missing_keys_returns_exit_code_2(capsys):
     with patch.dict("os.environ", {}, clear=True):
         code = cli_main(["--no-dotenv", "--probe"])
