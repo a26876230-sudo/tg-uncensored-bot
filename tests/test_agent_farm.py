@@ -268,6 +268,55 @@ def test_queued_worker_skips_provider_after_in_flight_429():
     assert hits["p2.test"] == 2
 
 
+def test_skipped_cooling_provider_revisited_if_fallbacks_fail():
+    p1_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal p1_calls
+        if request.url.host == "p1.test":
+            p1_calls += 1
+            if p1_calls == 1:
+                await asyncio.sleep(0.02)
+                return httpx.Response(429, headers={"Retry-After": "0.01"}, text="brief 429")
+            return _ok_response("p1-recovered", model="m1")
+        await asyncio.sleep(0.05)
+        return httpx.Response(503, text="p2 down")
+
+    specs = [
+        ProviderSpec(
+            name="p1",
+            family="p1",
+            base_url="https://p1.test/v1",
+            api_key="k1",
+            model="m1",
+            max_concurrency=1,
+        ),
+        ProviderSpec(
+            name="p2",
+            family="p2",
+            base_url="https://p2.test/v1",
+            api_key="k2",
+            model="m2",
+            max_concurrency=2,
+        ),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            pool = ProviderPool(specs, http_client=client, rate_limit_cooldown_s=0.01)
+            r1, r2 = await asyncio.gather(
+                pool.complete([{"role": "user", "content": "one"}], preferred_families=["p1", "p2"]),
+                pool.complete([{"role": "user", "content": "two"}], preferred_families=["p1", "p2"]),
+                return_exceptions=True,
+            )
+            # Worker 2 skipped cooling p1, hit 503 on p2, then revisited recovered p1 and succeeded.
+            assert not isinstance(r2, Exception)
+            assert r2.provider == "p1"
+            assert r2.content == "p1-recovered"
+
+    asyncio.run(run())
+
+
 def test_wall_clock_timeout_enforced_and_falls_back():
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "slow.test":

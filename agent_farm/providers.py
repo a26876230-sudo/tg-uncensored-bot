@@ -584,6 +584,7 @@ class ProviderPool:
         """Complete a chat prompt, rotating providers and falling back on errors."""
         candidates = await self._ordered_candidates(preferred_families=preferred_families)
         attempts: list[AttemptRecord] = []
+        skipped_cooling: list[_ProviderState] = []
 
         for idx, state in enumerate(candidates):
             has_healthy_fallback = any(
@@ -596,6 +597,22 @@ class ProviderPool:
                 temperature=temperature,
                 timeout_s=timeout_s,
                 skip_if_cooling=has_healthy_fallback,
+            )
+            attempts.append(attempt)
+            if result is not None:
+                result.attempts = attempts
+                return result
+            if attempt.error == "Skipped (provider cooling down)":
+                skipped_cooling.append(state)
+
+        for state in sorted(skipped_cooling, key=lambda st: st.cooldown_until):
+            result, attempt = await self._call_single(
+                state,
+                messages,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                timeout_s=timeout_s,
+                skip_if_cooling=False,
             )
             attempts.append(attempt)
             if result is not None:
