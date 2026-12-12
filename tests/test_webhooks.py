@@ -5,6 +5,7 @@ import json
 import httpx
 import pytest
 from telegram import Update
+from telegram.error import TimedOut
 from telegram.ext import Application, TypeHandler
 from telegram.request import HTTPXRequest
 
@@ -374,6 +375,26 @@ def test_startup_fails_when_no_bot_can_start(monkeypatch):
 
     async def fake_telegram(self, url, method, request_data=None, **kwargs):
         return 401, json.dumps({"ok": False, "error_code": 401, "description": "Unauthorized"}).encode()
+
+    monkeypatch.setattr(HTTPXRequest, "do_request", fake_telegram)
+
+    async def run():
+        events = asyncio.Queue()
+        results = asyncio.Queue()
+        await events.put({"type": "lifespan.startup"})
+        await asyncio.wait_for(app({"type": "lifespan"}, events.get, results.put), timeout=3)
+        assert results.get_nowait()["type"] == "lifespan.startup.failed"
+
+    asyncio.run(run())
+
+
+def test_startup_fails_on_a_temporary_telegram_error(monkeypatch):
+    app, _ = make_applications(monkeypatch, [])
+
+    async def fake_telegram(self, url, method, request_data=None, **kwargs):
+        if "123:test-nori" in url:
+            raise TimedOut()
+        return 200, json.dumps({"ok": True, "result": {"id": 124, "is_bot": True, "first_name": "Test"}}).encode()
 
     monkeypatch.setattr(HTTPXRequest, "do_request", fake_telegram)
 

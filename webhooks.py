@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, quote
 
 from dotenv import load_dotenv
 from telegram import InputFile, Update
-from telegram.error import TelegramError
+from telegram.error import InvalidToken, TelegramError
 
 import bot
 import bridge
@@ -210,10 +210,15 @@ class TelegramWebhooks:
                         await starting.enter_async_context(application)
                         await application.start()
                         starting.push_async_callback(application.stop)
-                    except Exception as exc:
-                        LOG.error("Could not initialize %s: %s", path, type(exc).__name__)
+                    except InvalidToken:
+                        LOG.error("Could not initialize %s: InvalidToken", path)
                         del self.routes[path]
                         continue
+                    except Exception as exc:
+                        # Временный сбой: хостинг перезапустит сайт, и оба бота поднимутся снова.
+                        LOG.error("Could not initialize Telegram webhooks: %s", type(exc).__name__)
+                        await send({"type": "lifespan.startup.failed", "message": "Telegram initialization failed"})
+                        return
                     stack.push_async_exit(starting.pop_all())
             if not self.routes:
                 await send({"type": "lifespan.startup.failed", "message": "Telegram initialization failed"})
