@@ -268,6 +268,43 @@ def test_queued_worker_skips_provider_after_in_flight_429():
     assert hits["p2.test"] == 2
 
 
+def test_wall_clock_timeout_enforced_and_falls_back():
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "slow.test":
+            await asyncio.sleep(0.5)
+            return _ok_response("too-late")
+        return _ok_response("fast-fallback", model="fast-model")
+
+    specs = [
+        ProviderSpec(
+            name="slow",
+            family="slow",
+            base_url="https://slow.test/v1",
+            api_key="k1",
+            model="m1",
+            timeout_s=0.05,
+        ),
+        ProviderSpec(
+            name="fast",
+            family="fast",
+            base_url="https://fast.test/v1",
+            api_key="k2",
+            model="m2",
+            timeout_s=5.0,
+        ),
+    ]
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            pool = ProviderPool(specs, http_client=client)
+            res = await pool.complete([{"role": "user", "content": "hi"}])
+            assert res.provider == "fast"
+            assert res.content == "fast-fallback"
+            assert "Timeout" in (res.attempts[0].error or "")
+
+    asyncio.run(run())
+
+
 def test_malformed_null_message_falls_back_to_next_provider():
     async def handler(request: httpx.Request) -> httpx.Response:
         if request.url.host == "bad.test":

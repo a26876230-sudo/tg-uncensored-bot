@@ -471,12 +471,13 @@ class ProviderPool:
                     )
                 state.total_requests += 1
                 t0 = self._clock()
-                response = await self._client.post(
-                    spec.endpoint(),
-                    headers=headers,
-                    json=payload,
-                    timeout=eff_timeout,
-                )
+                async with asyncio.timeout(eff_timeout):
+                    response = await self._client.post(
+                        spec.endpoint(),
+                        headers=headers,
+                        json=payload,
+                        timeout=eff_timeout,
+                    )
         except (httpx.TimeoutException, asyncio.TimeoutError) as exc:
             elapsed_ms = (self._clock() - t0) * 1000.0
             self._record_failure(state)
